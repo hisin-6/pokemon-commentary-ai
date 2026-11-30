@@ -22,20 +22,28 @@ venv\Scripts\python.exe scripts\team_preview_gui.py --render-dir renders\<動画
 
 ## ① パス1: 解析＋実況素材（Windows PowerShell・約20分）
 
-**先にVOICEVOXを起動する**（忘れると素材ゼロでBedrock代だけ消える）。
+**先に別のPowerShellでSBV2サーバーを起動して、そのままにしておく**（2026-11-30〜・既定の声＝くれぴ）。
+
+```powershell
+C:\Users\rotat\Style-Bert-VITS2\venv\Scripts\python.exe scripts\sbv2_server.py
+```
+
+`SBV2サーバー起動: http://127.0.0.1:5100` と出たら準備OK。起動し忘れるとパス1がすぐエラーで止まる
+（Bedrock代はかからない）。VOICEVOX（四国めたん）で作りたいときは、VOICEVOXを起動して
+下のコマンドに `--tts voicevox` を付ける。②以降はパス1と同じエンジンが自動で使われる。
 
 ```powershell
 venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<録画ファイル名>.mp4" --end-model runs/detect/train_end_screen2/weights/best.pt --ec2-url http://<EC2のIP>:5000 --conf 0.3 --render-out renders/<動画名> --debug-prompts
 ```
 
-✅ ログ末尾が `[レンダ] 素材出力完了: N 件`（N≧5くらい）ならOK。0件ならVOICEVOX未起動。
+✅ ログ末尾が `[レンダ] 素材出力完了: N 件`（N≧5くらい）ならOK。0件なら音声合成エンジン（VOICEVOX）かBedrockの設定を確認。
 
 ※ `--debug-prompts` は LLM に実際に送ったプロンプト全文を `logs/pipeline_*.log` に出す
 デバッグ用オプション（2026-08-21新設・当面は付けたままでOK）。Phi-3ローカルフォールバック分
 のみカバーし、実況の主経路であるBedrock（EC2側）のプロンプトはこのフラグでは出ない。
 EC2側で見たい場合はサーバー起動環境の環境変数 `DEBUG_PROMPTS=1` を別途設定すること。
 
-## ② パス1.5: フィラー生成（Windows・VOICEVOXそのまま）
+## ② パス1.5: フィラー生成（Windows・SBV2サーバー/VOICEVOXはそのまま）
 
 ```powershell
 venv\Scripts\python.exe scripts\generate_gap_commentary.py renders\<動画名> --ec2-url http://<EC2のIP>:5000
@@ -86,7 +94,8 @@ VMCの3Dモデルをワイプ合成できる（詳細: `docs/design/v2c-avatar-d
 
 | 症状 | 原因 | 対処 |
 |------|------|------|
-| ①や②で素材/フィラーが0件 | VOICEVOX未起動 | 起動して再実行 |
+| ①や②で素材/フィラーが0件 | VOICEVOX未起動（`--tts voicevox`時） | 起動して再実行 |
+| ①が「SBV2サーバーが起動していません」で止まる | SBV2サーバー未起動 | `scripts\sbv2_server.py` を起動して再実行 |
 | ②で 404 | EC2のserver.pyが古い | WinSCPで転送→`sudo systemctl restart pokemon-api` |
 | ②で 504 | Bedrock応答待ちタイムアウト | 再実行。続くならSKILL.mdの地雷リスト参照 |
 | ④でパネルが出ない | states.jsonlが無い（古い素材） | ①からやり直し |

@@ -1,13 +1,14 @@
 """
 scripts/resynthesize_fillers.py（フィラー文言差し替え＋WAV再合成）の単体テスト
 
-VOICEVOX は呼ばない（VoicevoxClient をフェイクに差し替える）。
+音声合成は呼ばない（create_tts_client をフェイクに差し替える）。
 
 テスト対象:
   - parse_edit   SEQ=新文言 のパース（"=" 無し・文言内の "="・前後空白）
   - load_jsonl / write_jsonl  空行スキップ・日本語のまま書き出し・往復一致
   - main         正常系（対象行だけ更新・WAV上書き・duration再計算・他行不変）
                  fillers.jsonl 無し／存在しない seq／speaker の決定順
+                 tts_engine は render_info.json に従う（未記録なら voicevox）
 """
 
 from __future__ import annotations
@@ -47,12 +48,14 @@ def _make_wav(seconds: float, rate: int = 24000) -> bytes:
 
 
 class _FakeClient:
-    """VoicevoxClient の代わり。文字数×0.1秒のWAVを返し、呼び出しを記録する。"""
+    """音声合成クライアントの代わり。文字数×0.1秒のWAVを返し、呼び出しを記録する。"""
     instances: list["_FakeClient"] = []
 
-    def __init__(self, url, speaker):
+    def __init__(self, engine, url, speaker, sbv2_url=None):
+        self.engine = engine
         self.url = url
         self.speaker = speaker
+        self.sbv2_url = sbv2_url
         self.texts: list[str] = []
         _FakeClient.instances.append(self)
 
@@ -64,7 +67,10 @@ class _FakeClient:
 @pytest.fixture
 def fake_client(monkeypatch):
     _FakeClient.instances = []
-    monkeypatch.setattr(rf, "VoicevoxClient", _FakeClient)
+    def _factory(engine, *, voicevox_url="http://localhost:50021", speaker=2, sbv2_url=None, check=True):
+        return _FakeClient(engine, voicevox_url, speaker, sbv2_url)
+
+    monkeypatch.setattr(rf, "create_tts_client", _factory)
     return _FakeClient
 
 
@@ -209,3 +215,23 @@ def test_main_speaker_resolution(render_dir, fake_client, render_info, cli, expe
 def test_main_passes_voicevox_url(render_dir, fake_client):
     rf.main([str(render_dir), "--edit", "0=x", "--voicevox-url", "http://example:1234"])
     assert fake_client.instances[0].url == "http://example:1234"
+
+
+# ── tts_engine（2026-11-30・ADR-010）────────────────────────────
+
+@pytest.mark.parametrize("render_info,expected", [
+    (None, "voicevox"),                       # render_info.json 無し → 従来のVOICEVOX
+    ({"speaker": 2}, "voicevox"),             # tts_engine 未記録（2026-11-30より前の素材）
+    ({"speaker": 2, "tts_engine": "sbv2"}, "sbv2"),
+])
+def test_main_uses_pass1_tts_engine(render_dir, fake_client, render_info, expected):
+    if render_info is not None:
+        (render_dir / "render_info.json").write_text(json.dumps(render_info), encoding="utf-8")
+    assert rf.main([str(render_dir), "--edit", "0=x"]) == 0
+    assert fake_client.instances[0].engine == expected
+
+
+def test_main_passes_sbv2_url(render_dir, fake_client):
+    (render_dir / "render_info.json").write_text(json.dumps({"tts_engine": "sbv2"}), encoding="utf-8")
+    rf.main([str(render_dir), "--edit", "0=x", "--sbv2-url", "http://example:5100"])
+    assert fake_client.instances[0].sbv2_url == "http://example:5100"

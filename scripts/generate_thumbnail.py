@@ -76,6 +76,18 @@ _CHARACTER_NAME = "花圓くれぴ"
 # pipeline.py/server.pyのpersona分岐と同じパターン
 _CHARACTER_NAME_NEUTRAL = "VOICEVOX：四国めたん"
 
+
+def character_name_for(persona: str, tts_engine: str) -> str:
+    """サムネイルのバッジ下に出すキャラ名（クレジット）を決める。
+
+    2026-11-30（ADR-010）: 既定の音声がStyle-Bert-VITS2（くれぴの声）になったため、
+    「VOICEVOX：四国めたん」はVOICEVOXで合成した素材のときだけ出す。
+    neutral＋SBV2は名前もVOICEVOXクレジットも不要なので空文字（描画しない）。
+    """
+    if persona != "neutral":
+        return _CHARACTER_NAME
+    return _CHARACTER_NAME_NEUTRAL if tts_engine == "voicevox" else ""
+
 # ── 構築（チーム編成）アイコン ─────────────────────────────────────────────
 # pokedb.sqlite（scripts/build_pokedb.py がPokeAPIから構築した図鑑DB）で
 # 和名→PokeAPI図鑑番号を引き、公式スプライトをローカルキャッシュして使う。
@@ -415,9 +427,10 @@ def compose_thumbnail(frame_png: Path, out_png: Path, label: str,
               stroke_width=2, stroke_fill=(0, 0, 0, 200))
 
     name_font = ImageFont.truetype(font_path, size=max(1, int(h * 0.032))) if font_path else font
-    draw.text((badge_x, badge_y + badge_h + int(h * 0.012)), character_name,
-              font=name_font, fill=(255, 255, 255, 255),
-              stroke_width=3, stroke_fill=(0, 0, 0, 255))
+    if character_name:
+        draw.text((badge_x, badge_y + badge_h + int(h * 0.012)), character_name,
+                  font=name_font, fill=(255, 255, 255, 255),
+                  stroke_width=3, stroke_fill=(0, 0, 0, 255))
 
     composed = Image.alpha_composite(img.convert("RGBA"), overlay)
 
@@ -529,9 +542,9 @@ def generate_thumbnail(render_dir: Path, video: Path = None, out: Path = None,
         if label_override is not None:
             moment["label"] = label_override
 
+    info_path = render_dir / "render_info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
     if video is None:
-        with (render_dir / "render_info.json").open(encoding="utf-8") as fp:
-            info = json.load(fp)
         video = resolve_video_path(info["video"])
     if not video.exists():
         raise FileNotFoundError(f"元動画が見つかりません: {video}")
@@ -572,7 +585,8 @@ def generate_thumbnail(render_dir: Path, video: Path = None, out: Path = None,
                                  for name in roster_names) if p is not None]
             roster_icon_pngs = icons or None
 
-        character_name = _CHARACTER_NAME_NEUTRAL if persona == "neutral" else _CHARACTER_NAME
+        # tts_engine 未記録（2026-11-30より前）の素材はVOICEVOX
+        character_name = character_name_for(persona, info.get("tts_engine", "voicevox"))
         compose_thumbnail(frame_png, out, moment["label"],
                           avatar_face_png=avatar_face_png,
                           roster_icon_pngs=roster_icon_pngs,

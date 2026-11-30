@@ -1,11 +1,12 @@
-"""fillers.jsonl の特定行(seq)だけ文言を差し替えて、対応するWAVをVOICEVOXで再合成する。
+"""fillers.jsonl の特定行(seq)だけ文言を差し替えて、対応するWAVを再合成する。
+音声合成エンジンは render_info.json の tts_engine（パス1と同じ・未記録ならVOICEVOX）に従う。
 
 Bedrockは呼ばない（差し替え後の文言は呼び出し側で確定済みという前提）ので追加課金なし。
 「実況内容の重複が見つかったのでフィラーの言い回しだけ直したい」ような場面向け。
 文言（字幕）とWAV（音声）が必ず一致した状態を保つのが目的
 （commentaryフィールドだけをテキストエディタで書き換えると字幕と音声がズレるため、これは避けること）。
 
-事前準備: VOICEVOX を起動しておくこと（実行環境: Windows Python）
+事前準備: パス1と同じ音声合成エンジン（SBV2サーバー or VOICEVOX）を起動しておくこと（実行環境: Windows Python）
 
 使い方:
     venv\\Scripts\\python.exe scripts\\resynthesize_fillers.py renders\\<動画名> ^
@@ -26,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.output.render_sink import RenderSink
-from src.output.voicevox_client import VoicevoxClient
+from src.output.tts_factory import create_tts_client, engine_from_render_info
 
 
 def parse_edit(raw: str) -> tuple[int, str]:
@@ -60,6 +61,8 @@ def main(argv=None) -> int:
     parser.add_argument("--voicevox-url", default="http://localhost:50021")
     parser.add_argument("--speaker", type=int, default=None,
                         help="省略時はrender_info.jsonの値")
+    parser.add_argument("--sbv2-url", default=None,
+                        help="SBV2サーバーのURL（既定 http://localhost:5100）")
     args = parser.parse_args(argv)
 
     render_dir = Path(args.render_dir)
@@ -68,10 +71,10 @@ def main(argv=None) -> int:
         print(f"エラー: {fillers_path} が見つかりません", file=sys.stderr)
         return 1
 
-    speaker = args.speaker
-    if speaker is None:
-        info_path = render_dir / "render_info.json"
-        speaker = json.loads(info_path.read_text(encoding="utf-8")).get("speaker", 2) if info_path.exists() else 2
+    info_path = render_dir / "render_info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
+    speaker = args.speaker if args.speaker is not None else info.get("speaker", 2)
+    tts_engine = engine_from_render_info(info)
 
     edits = dict(args.edit)
     rows = load_jsonl(fillers_path)
@@ -81,7 +84,10 @@ def main(argv=None) -> int:
         print(f"エラー: seq {missing} が fillers.jsonl に存在しません", file=sys.stderr)
         return 1
 
-    client = VoicevoxClient(url=args.voicevox_url, speaker=speaker)
+    tts_kwargs = {"voicevox_url": args.voicevox_url, "speaker": speaker}
+    if args.sbv2_url:
+        tts_kwargs["sbv2_url"] = args.sbv2_url
+    client = create_tts_client(tts_engine, **tts_kwargs)
     wav_dir = render_dir / "wav"
 
     for seq, new_text in edits.items():

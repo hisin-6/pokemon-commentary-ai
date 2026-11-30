@@ -9,7 +9,7 @@ Sprint 5: パイプライン統合スクリプト
   3. OpenCV 差分検出でイベント判定
   4. イベント検知時: EasyOCR でテキスト取得
   5. Phi-3 mini (Ollama) で実況文生成
-  6. VOICEVOX で音声合成 → 再生
+  6. Style-Bert-VITS2（既定）または VOICEVOX で音声合成 → 再生
 
 オプションで EC2 API 経由の Bedrock Vision 分析も利用可能（ターン切替・交代・気絶時）。
 
@@ -19,7 +19,7 @@ Sprint 5: パイプライン統合スクリプト
 事前起動:
   - OBS仮想カメラ ON（カメラ番号 3）
   - Ollama 起動（ollama serve）
-  - VOICEVOX 起動（localhost:50021）
+  - SBV2サーバー起動（scripts/sbv2_server.py・localhost:5100）。--tts voicevox なら VOICEVOX 起動（localhost:50021）
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ from src.analytics.situation_warehouse import (
 from src.commentary.phi3_client import Phi3Client
 from src.output.audio_player import AudioPlayer
 from src.output.render_sink import RenderSink
-from src.output.voicevox_client import VoicevoxClient
+from src.output.tts_factory import DEFAULT_TTS_ENGINE, TTS_ENGINES, create_tts_client
 from src.pokedb.classifier import CATEGORY_POKEMON, PokeClassifier
 from src.pokedb.mega_forms import get_mega_types
 from src.pokedb.team_preview import format_team_preview_hint, load_team_preview
@@ -3041,6 +3041,9 @@ def _call_bedrock_text(
 # ─── メインパイプライン ────────────────────────────────────────────────────────
 
 class Pipeline:
+    # ログ表示用。__init__ を通さないテスト用インスタンスでも参照できるようクラス属性にも置く
+    _tts_engine: str = DEFAULT_TTS_ENGINE
+
     def __init__(
         self,
         camera_index: int,
@@ -3060,8 +3063,19 @@ class Pipeline:
         persona: str = "kurepi",
         # 2026-08-14: 3Dモデル一時差し替え検証用（--persona neutral）。
         # "kurepi"=花圓くれぴ（デフォルト・従来動作）/"neutral"=中立実況口調
+        tts_engine: str = DEFAULT_TTS_ENGINE,
+        sbv2_url: str | None = None,
+        # 2026-11-30（ADR-010）: 音声合成エンジン。"sbv2"=Style-Bert-VITS2（既定）/
+        # "voicevox"=VOICEVOX。SBV2サーバー未起動ならここで止める（重い初期化の前に確認）
     ):
         log.info("=== パイプライン初期化 ===")
+
+        log.info("音声合成クライアント初期化（%s）...", tts_engine)
+        tts_kwargs = {"speaker": speaker}
+        if sbv2_url:
+            tts_kwargs["sbv2_url"] = sbv2_url
+        self._tts = create_tts_client(tts_engine, **tts_kwargs)
+        self._tts_engine = tts_engine
         self._persona = persona
 
         log.info("EasyOCR 初期化中...")
@@ -3075,9 +3089,6 @@ class Pipeline:
 
         log.info("Phi-3 クライアント初期化...")
         self._phi3 = Phi3Client(persona=persona)
-
-        log.info("VOICEVOX クライアント初期化...")
-        self._voicevox = VoicevoxClient(speaker=speaker)
 
         log.info("AudioPlayer 初期化...")
         self._player = AudioPlayer(device=audio_device)
@@ -3152,6 +3163,7 @@ class Pipeline:
                 "video": video_path,
                 "sample_fps": video_sample_fps,
                 "speaker": speaker,
+                "tts_engine": tts_engine,
             })
             log.info("[レンダ] 素材出力モード: %s（実況音声は再生せず保存）",
                      self._render_sink.out_dir)
@@ -3805,7 +3817,7 @@ class Pipeline:
                     log.info("[レンダ] 素材出力完了: %d 件 → %s", saved, self._render_sink.out_dir)
                 else:
                     log.warning("[レンダ] ⚠ 実況素材が 1 件も保存されていません。"
-                                "VOICEVOX の起動と Bedrock（--ec2-url）の設定を確認してください。")
+                                "音声合成エンジン（--tts）の起動と Bedrock（--ec2-url）の設定を確認してください。")
             # self._generate_battle_template()  # 手動で scripts/generate_battle_template.py を使うため無効化
 
     # def _generate_battle_template(self) -> None:
@@ -4986,9 +4998,9 @@ class Pipeline:
                 history.pop(0)
 
             try:
-                wav_bytes = self._voicevox.generate_wav(commentary)
+                wav_bytes = self._tts.generate_wav(commentary)
             except Exception as e:
-                log.error(f"VOICEVOX エラー（後付け）: {e}")
+                log.error(f"音声合成エラー（後付け・{self._tts_engine}）: {e}")
                 continue
 
             entry = self._render_sink.add(ev["event_time"], ev["event_type"], commentary,
@@ -5347,13 +5359,14 @@ class Pipeline:
         def _run() -> None:
             try:
                 t0 = time.perf_counter()
-                wav_bytes = self._voicevox.generate_wav(commentary)
+                wav_bytes = self._tts.generate_wav(commentary)
                 log.debug(f"音声合成完了 ({time.perf_counter()-t0:.2f}s): {len(wav_bytes)} bytes")
             except requests.exceptions.ConnectionError:
-                log.error("VOICEVOX が起動していません。VOICEVOX を起動してください。")
+                log.error("音声合成エンジン（%s）に接続できません。起動を確認してください。",
+                          self._tts_engine)
                 return
             except Exception as e:
-                log.error(f"VOICEVOX エラー: {e}")
+                log.error(f"音声合成エラー（{self._tts_engine}）: {e}")
                 return
             # レンダリング素材出力モード: 再生せず保存して終了
             if self._render_sink is not None:
@@ -6613,7 +6626,12 @@ def main() -> None:
     parser.add_argument("--interval", type=float, default=1.0,
                         help="キャプチャ間隔（秒、デフォルト: 1.0）")
     parser.add_argument("--speaker", type=int,   default=2,
-                        help="VOICEVOX 話者 ID（デフォルト: 2 = 四国めたん）")
+                        help="VOICEVOX 話者 ID（デフォルト: 2 = 四国めたん・--tts voicevox 時のみ有効）")
+    parser.add_argument("--tts", choices=TTS_ENGINES, default=DEFAULT_TTS_ENGINE,
+                        help="音声合成エンジン（既定 sbv2＝Style-Bert-VITS2・scripts/sbv2_server.py の起動が必要。"
+                             "voicevox＝VOICEVOX）")
+    parser.add_argument("--sbv2-url", default=None,
+                        help="SBV2サーバーのURL（既定 http://localhost:5100）")
     parser.add_argument("--cpu",     action="store_true",
                         help="EasyOCR を CPU モードで実行（GPU 無効）")
     parser.add_argument("--conf",    type=float, default=0.5,
@@ -6668,6 +6686,8 @@ def main() -> None:
         render_out=args.render_out,
         game_mode=args.game_mode,
         persona=args.persona,
+        tts_engine=args.tts,
+        sbv2_url=args.sbv2_url,
     )
     pipeline.run()
 

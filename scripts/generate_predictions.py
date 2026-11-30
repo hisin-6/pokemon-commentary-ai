@@ -290,15 +290,19 @@ def request_payoff(ec2_url: str, prediction_text: str, hit: bool, outcome_summar
 
 
 def synthesize_predictions(render_dir: Path, items: list, voicevox_url: str,
-                           speaker: int) -> list:
-    """予測・回収セリフをVOICEVOXでWAV化し predictions.jsonl のエントリ列を返す。
+                           speaker: int, tts_engine: str = "voicevox",
+                           sbv2_url: str | None = None) -> list:
+    """予測・回収セリフを音声合成（パス1と同じエンジン）でWAV化し predictions.jsonl のエントリ列を返す。
 
     items: [{"time": .., "text": .., "event_type": "prediction"/"prediction_payoff"}, ...]
     """
     from src.output.render_sink import RenderSink
-    from src.output.voicevox_client import VoicevoxClient
+    from src.output.tts_factory import create_tts_client
 
-    client = VoicevoxClient(url=voicevox_url, speaker=speaker)
+    kwargs = {"voicevox_url": voicevox_url, "speaker": speaker}
+    if sbv2_url:
+        kwargs["sbv2_url"] = sbv2_url
+    client = create_tts_client(tts_engine, **kwargs)
     wav_dir = render_dir / "wav"
     wav_dir.mkdir(exist_ok=True)
     entries = []
@@ -328,6 +332,9 @@ def main(argv=None) -> int:
                         help="VOICEVOXのURL（既定 http://localhost:50021）")
     parser.add_argument("--speaker", type=int, default=None,
                         help="VOICEVOX話者ID（省略時はrender_info.jsonの値）")
+    parser.add_argument("--sbv2-url", default=None,
+                        help="SBV2サーバーのURL（既定 http://localhost:5100）。"
+                             "エンジンはrender_info.jsonのtts_engine（パス1と同じ）に従う")
     parser.add_argument("--dry-run", action="store_true",
                         help="Bedrock生成結果の表示まで（VOICEVOX不要・predictions.jsonl未更新）")
     parser.add_argument("--persona", choices=["kurepi", "neutral"], default="kurepi",
@@ -416,8 +423,11 @@ def main(argv=None) -> int:
     with (render_dir / "render_info.json").open(encoding="utf-8") as fp:
         info = json.load(fp)
     speaker = args.speaker if args.speaker is not None else int(info.get("speaker", 2))
+    from src.output.tts_factory import engine_from_render_info
+    tts_engine = engine_from_render_info(info)
 
-    written = synthesize_predictions(render_dir, items, args.voicevox_url, speaker)
+    written = synthesize_predictions(render_dir, items, args.voicevox_url, speaker,
+                                     tts_engine=tts_engine, sbv2_url=args.sbv2_url)
     predictions_path = render_dir / "predictions.jsonl"
     with predictions_path.open("w", encoding="utf-8") as fp:
         for e in written:

@@ -145,8 +145,8 @@ def _make_render_pipeline(tmp_path, video_now: float) -> Pipeline:
     """__init__ を通さずに _speak_async に必要な属性だけ持つ Pipeline を作る。"""
     p = Pipeline.__new__(Pipeline)
     p._video_now = video_now
-    p._voicevox = MagicMock()
-    p._voicevox.generate_wav.return_value = _make_wav(0.4)
+    p._tts = MagicMock()
+    p._tts.generate_wav.return_value = _make_wav(0.4)
     p._player = MagicMock()
     p._render_sink = RenderSink(tmp_path)
     p._speech_thread = None
@@ -249,7 +249,7 @@ class TestDispatchCommentaryPosthocMode:
 
     def test_buffers_event_without_network_or_synthesis(self, tmp_path, monkeypatch):
         p = _make_posthoc_pipeline(tmp_path)
-        p._voicevox = MagicMock()
+        p._tts = MagicMock()
         p._render_context = MagicMock(return_value={"turn": 1, "move_log": []})
         bedrock_called = MagicMock()
         monkeypatch.setattr(pipeline_module, "_call_bedrock_vision", bedrock_called)
@@ -270,7 +270,7 @@ class TestDispatchCommentaryPosthocMode:
             "render_context": {"turn": 1, "move_log": []},
         }
         bedrock_called.assert_not_called()
-        p._voicevox.generate_wav.assert_not_called()
+        p._tts.generate_wav.assert_not_called()
         # マニフェストにはまだ何も書かれない（生成は run() 完了後）
         assert not (tmp_path / "manifest.jsonl").exists()
 
@@ -370,8 +370,8 @@ class TestDispatchCommentaryLiveMode:
         p._move_log = []
         p._persona = "kurepi"
         p._phi3 = MagicMock()
-        p._voicevox = MagicMock()
-        p._voicevox.generate_wav.return_value = _make_wav(0.3)
+        p._tts = MagicMock()
+        p._tts.generate_wav.return_value = _make_wav(0.3)
         p._player = MagicMock()
         p._speech_thread = None
         p._render_context = MagicMock(return_value=None)
@@ -425,7 +425,7 @@ class TestDispatchCommentaryLiveMode:
                     for t in pipeline_module._GLITCH_TEMPLATES]
         assert p._commentary_history[0] in expected
         # 音声も差し替え後テキストで合成される
-        synthesized = p._voicevox.generate_wav.call_args[0][0]
+        synthesized = p._tts.generate_wav.call_args[0][0]
         assert synthesized == p._commentary_history[0]
 
 
@@ -440,8 +440,8 @@ class TestGeneratePosthocCommentary:
         p._classifier = None
         p._persona = "kurepi"
         p._phi3 = MagicMock()
-        p._voicevox = MagicMock()
-        p._voicevox.generate_wav.return_value = _make_wav(0.3)
+        p._tts = MagicMock()
+        p._tts.generate_wav.return_value = _make_wav(0.3)
         p._pending_render_events = []
         # 戦況ウェアハウス（2026-08-04）: 実データ（data/battle_situations.sqlite）を
         # 汚さないようテスト専用のtmp_pathに向ける
@@ -784,7 +784,7 @@ class TestGeneratePosthocCommentary:
              "battle_context": {}, "move_log": [], "render_context": None},
         ]
         monkeypatch.setattr(pipeline_module, "_call_bedrock_text", lambda *a, **k: ("実況", "a"))
-        p._voicevox.generate_wav.side_effect = Exception("voicevox down")
+        p._tts.generate_wav.side_effect = Exception("voicevox down")
 
         p._generate_posthoc_commentary()  # 例外を投げずにスキップすること
 
@@ -811,7 +811,7 @@ class TestGeneratePosthocCommentary:
         assert entry["commentary"] in expected
         assert "矛盾" not in entry["commentary"]
         # 音声も差し替え後テキストで合成される（字幕と音声の不一致防止）
-        synthesized = p._voicevox.generate_wav.call_args[0][0]
+        synthesized = p._tts.generate_wav.call_args[0][0]
         assert synthesized == entry["commentary"]
 
     def test_rerun_clears_previous_situation_warehouse_rows(self, tmp_path, monkeypatch):
@@ -855,8 +855,8 @@ class TestGeneratePosthocCommentary:
         p1._classifier = None
         p1._persona = "kurepi"
         p1._phi3 = MagicMock()
-        p1._voicevox = MagicMock()
-        p1._voicevox.generate_wav.return_value = _make_wav(0.3)
+        p1._tts = MagicMock()
+        p1._tts.generate_wav.return_value = _make_wav(0.3)
         p1._pending_render_events = [
             {"event_time": 1.0, "event_type": "battle_start", "game_state": {"ocr_text": ""},
              "battle_context": {}, "move_log": [], "render_context": None},
@@ -874,8 +874,8 @@ class TestGeneratePosthocCommentary:
         p2._classifier = None
         p2._persona = "kurepi"
         p2._phi3 = MagicMock()
-        p2._voicevox = MagicMock()
-        p2._voicevox.generate_wav.return_value = _make_wav(0.3)
+        p2._tts = MagicMock()
+        p2._tts.generate_wav.return_value = _make_wav(0.3)
         p2._pending_render_events = [
             {"event_time": 1.0, "event_type": "battle_start", "game_state": {"ocr_text": ""},
              "battle_context": {}, "move_log": [], "render_context": None},

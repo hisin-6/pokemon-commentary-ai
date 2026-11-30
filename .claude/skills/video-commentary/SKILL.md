@@ -61,9 +61,9 @@
 
 | # | 工程 | 実行場所 | 性質 |
 |---|------|---------|------|
-| ① | パス1（解析＋素材） | Windows（要VOICEVOX） | **機械的**（コマンド1つ） |
-| ② | パス1.5（フィラー生成） | Windows（要VOICEVOX・EC2） | **機械的**（コマンド1つ） |
-| ②.5 | パス1.6（予測→回収・任意） | Windows（要VOICEVOX・EC2） | **機械的**（コマンド1つ・材料が無ければ0件で正常終了） |
+| ① | パス1（解析＋素材） | Windows（要SBV2サーバー or VOICEVOX） | **機械的**（コマンド1つ） |
+| ② | パス1.5（フィラー生成） | Windows（要SBV2サーバー or VOICEVOX・EC2） | **機械的**（コマンド1つ） |
+| ②.5 | パス1.6（予測→回収・任意） | Windows（要SBV2サーバー or VOICEVOX・EC2） | **機械的**（コマンド1つ・材料が無ければ0件で正常終了） |
 | ②.7 | パス1.7（重複確認・改善・任意） | WSL（目視）＋Windows（音声再合成） | **半自動**: 3つのjsonlを時刻順にマージして目視、フィラーが直前の本編実況を言い直していないか確認。見つかったら文言を書き換えて`resynthesize_fillers.py`で音声を合わせる |
 | ③ | ネタバレ検査 | WSL | **半自動**: `check_spoilers.py`が技名先読みを自動検出（実測されたネタバレの全パターン）。＋タイムラインの目視で勝敗・気絶の先取りを確認。predictions.jsonlも②.5実行時は③の前に生成しておき、回収文が未来情報を含んでいないか目視確認に含めること（当落判定自体はPython側の確定事実だが、③のスクリプト対応状況は実装時に要確認）。**②.7で文言を直した場合は必ずこの③をやり直すこと**（文言が変わっているため） |
 | ④ | パス2（合成） | WSL | **機械的**（コマンド1つ） |
@@ -133,10 +133,33 @@ venv\Scripts\python.exe scripts\team_preview_gui.py --render-dir renders\<動画
   **含まれない**ため、パス1を何度再実行してもteam_preview.jsonは消えない
   （試行錯誤しながらパス1をやり直しても入力し直す必要はない）
 
+### 音声合成エンジン（2026-11-30〜・ADR-010）
+
+- **既定はStyle-Bert-VITS2（くれぴの声・設定E）**。パス1の前に**別のPowerShellで
+  SBV2サーバーを起動したままにしておく**（モデル読み込み約3秒・VRAM約2GB）:
+  ```
+  C:\Users\rotat\Style-Bert-VITS2\venv\Scripts\python.exe scripts\sbv2_server.py
+  ```
+  `SBV2サーバー起動: http://127.0.0.1:5100` が出たら準備OK。未起動だとパス1は
+  **EasyOCR等の初期化前にエラーで止まる**（途中でVOICEVOXに切り替えて声が混ざる事故を防ぐため、
+  黙ってフォールバックしない）
+- VOICEVOX（四国めたん）で作りたいときはパス1に `--tts voicevox` を付ける（VOICEVOXを起動）
+- **パス1が使ったエンジンは `render_info.json` の `tts_engine` に記録され、パス1.5/1.6/
+  `resynthesize_fillers.py` は自動で同じエンジンを使う**（2026-11-30より前の素材は記録が無い＝VOICEVOX扱い）。
+  エンジンごとにWAVのサンプリングレートが違う（SBV2=44.1kHz/VOICEVOX=24kHz）ので、
+  1本の動画で混ぜるとパス2が「WAVフォーマット不一致」で止まる
+- 合成は1文約4秒（声色加工込み）。VOICEVOXより遅いが動画モードでは問題なし
+- 声の調整（高さ・声色・話速など）は `sbv2_server.py --help` の起動オプションで変えられる。
+  試聴は `scripts/sbv2_step_compare.py`
+- サムネイルの「VOICEVOX：四国めたん」表記はVOICEVOX素材のときだけ出る（neutral＋SBV2は表記なし）
+- **当面はアバター（四国めたんVRM）と声（くれぴ）が一致しないが了承済み**（2026-11-30・しばらく動画は
+  アップロードしない）。アバター無しでパス2まで作っておき、3Dモデル完成後に
+  `play_and_animate_avatar.py`で録画→`--avatar-video`付きでパス2だけやり直せばよい
+
 ### パス1（Windows PowerShell）
 
 ```
-# ⚠️ 事前に必ず VOICEVOX を起動する（忘れると素材ゼロ・Bedrock代だけ消える）
+# ⚠️ 事前に必ず SBV2サーバー（--tts voicevox 時はVOICEVOX）を起動する（上記「音声合成エンジン」参照）
 # ⚠️ 当面 --persona neutral を付ける（上記「persona」参照）
 # ⚠️ 当面 --debug-prompts も付ける（下記「プロンプトのデバッグログ」参照）
 venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<動画>.mp4" ^
@@ -149,13 +172,13 @@ venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<動画>.mp4
 指定方法は残っているので、必要になれば`--model runs/detect/train4/weights/best.pt`等を
 追加するだけで復活できる）
 
-成功確認: ログ末尾に `[レンダ] 素材出力完了: N 件`（0件なら失敗＝ほぼVOICEVOX未起動）。
+成功確認: ログ末尾に `[レンダ] 素材出力完了: N 件`（0件なら失敗＝音声合成エンジンかBedrockの設定を確認）。
 `renders/<動画名>/` に manifest.jsonl・timeline.jsonl・states.jsonl・wav/ ができる。
 
 ⚠️ **同じ--render-outへの再実行は前回素材（manifest/wav/timeline/states/fillers）を
 自動クリアして作り直す**（RenderSinkの仕様・追記による新旧混在事故の再発防止）。
 
-### パス1.5（Windows・VOICEVOX起動必須）
+### パス1.5（Windows・パス1と同じ音声合成エンジンを起動しておく）
 
 ```
 # ⚠️ --persona はパス1と必ず同じ値にする（当面 neutral）
@@ -169,7 +192,7 @@ venv\Scripts\python.exe scripts\generate_gap_commentary.py renders\<動画名> -
 タイムスタンプが古いままなら、それはdry-runだった可能性が高い。
 ⚠️ Bedrock生成は毎回ガチャ。dry-runで見た文面と本実行の文面は別物になる。
 
-### パス1.6（予測→回収・Windows・VOICEVOX起動必須・任意・2026-08-21新設）
+### パス1.6（予測→回収・Windows・パス1と同じ音声合成エンジンを起動しておく・任意・2026-08-21新設）
 
 ```
 # まず --dry-run で予測・回収の文面を確認（VOICEVOX不要・predictions.jsonlは書かれない）
@@ -444,7 +467,7 @@ fillers.jsonl を直接編集してパス2を再実行する（音声再合成�
 
 | 地雷 | 症状 | 回避/対処 |
 |------|------|-----------|
-| VOICEVOX未起動でパス1/1.5 | 素材0件（Bedrock代だけ消える） | 実行前に必ず起動。パス1はログ末尾のレンダサマリーで検知 |
+| VOICEVOX未起動でパス1/1.5 | 素材0件（Bedrock代だけ消える） | 実行前に必ず起動。パス1はログ末尾のレンダサマリーで検知。SBV2（既定）は未起動ならパス1が初期化時点でエラー停止する（2026-11-30〜） |
 | server.py変更後の未デプロイ/未再起動 | `/api/script` 404 | WinSCPで転送→`sudo systemctl restart pokemon-api`（gunicornは自動リロードしない） |
 | Bedrock read_timeout | `/api/script` 504 | vision=5秒/script=60秒に分離済み（`bedrock_script`）。scriptを重くしたら`BEDROCK_SCRIPT_TIMEOUT_SEC`を見直す。2026-07-22〜: `/api/script`は無言区間1つ分だけを処理する設計になり1リクエストあたりの生成量が減ったため、gunicorn worker timeout（30秒）に抵触するリスクはむしろ下がった |
 | ffmpeg 4.2（WSL）のamix | `Option 'normalize' not found` | normalize不使用の互換実装済み（1/2スケールをvolume=2補償＋トラック同尺パディング）。**この構造を変えないこと** |

@@ -617,3 +617,17 @@ class TestCliDefaults:
         _, kwargs = mock_gen.call_args
         assert kwargs["team"] is None
         assert kwargs["use_team_preview_roster"] is False
+
+
+class TestCharacterNameFor:
+    """2026-11-30（ADR-010）: VOICEVOXクレジットはVOICEVOXで合成した素材のときだけ出す。"""
+
+    def test_kurepi_always_shows_name(self):
+        assert gt.character_name_for("kurepi", "sbv2") == gt._CHARACTER_NAME
+        assert gt.character_name_for("kurepi", "voicevox") == gt._CHARACTER_NAME
+
+    def test_neutral_voicevox_shows_credit(self):
+        assert gt.character_name_for("neutral", "voicevox") == gt._CHARACTER_NAME_NEUTRAL
+
+    def test_neutral_sbv2_shows_nothing(self):
+        assert gt.character_name_for("neutral", "sbv2") == ""
