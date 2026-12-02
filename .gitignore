@@ -136,3 +136,15 @@ docs/charactordesign/
 
 # AWS/EC2セキュリティ点検手順（自宅IP・環境の内部構成を含むため非公開・2026-11-24）
 docs/manual/aws-security-maintenance-2026-11.md
+sbv2_ab_test/01_A_raw.wav
+sbv2_ab_test/01_B_sbv2pitch.wav
+sbv2_ab_test/01_C_worldonly.wav
+sbv2_ab_test/01_D_current.wav
+sbv2_ab_test/02_A_raw.wav
+sbv2_ab_test/02_B_sbv2pitch.wav
+sbv2_ab_test/02_C_worldonly.wav
+sbv2_ab_test/02_D_current.wav
+sbv2_ab_test/03_A_raw.wav
+sbv2_ab_test/03_B_sbv2pitch.wav
+sbv2_ab_test/03_C_worldonly.wav
+sbv2_ab_test/03_D_current.wav
