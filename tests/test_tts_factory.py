@@ -60,8 +60,9 @@ def _response(status=200, content=b"RIFFwav", json_body=None):
 # ── create_tts_client ────────────────────────────────────────
 
 def test_default_engine_is_sbv2():
+    # ADR-011: gsv を追加したが、通しの確認が終わるまで既定は sbv2 のまま
     assert tf.DEFAULT_TTS_ENGINE == "sbv2"
-    assert set(tf.TTS_ENGINES) == {"sbv2", "voicevox"}
+    assert set(tf.TTS_ENGINES) == {"sbv2", "gsv", "voicevox"}
 
 
 def test_voicevox_client_keeps_url_and_speaker():

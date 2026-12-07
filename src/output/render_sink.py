@@ -10,6 +10,10 @@
     ├── render_info.json   # 元動画パス等のメタ情報
     ├── manifest.jsonl     # 1行=1実況 {seq, event_time, event_type, commentary, wav, duration}
     └── wav/
+
+合成をパス1から分けるエンジン（GPT-SoVITS・ADR-011）では、パス1は WAV を書かず、
+``tts_pending: true``・``duration: null`` のエントリだけを残す。パス1.2
+（``scripts/synthesize_tts.py``）が同じ ``wav`` パスに合成して duration を埋める。
         ├── 0001_battle_start.wav
         └── ...
 """
@@ -133,29 +137,34 @@ class RenderSink:
             json.dump(payload, fp, ensure_ascii=False, indent=2)
 
     def add(self, event_time: float, event_type: str, commentary: str,
-            wav_bytes: bytes, context: dict = None) -> dict:
+            wav_bytes: bytes | None, context: dict = None) -> dict:
         """実況1件を保存し、マニフェストに書いたエントリを返す。
 
         Args:
             event_time: イベント検知時点の動画内時刻（秒・``Pipeline._now()``）
             event_type: 発火イベント種別（battle_start / move_used / faint 等）
             commentary: 実況テキスト
-            wav_bytes:  VOICEVOX が生成した WAV バイト列
+            wav_bytes:  音声合成エンジンが生成した WAV バイト列。None なら合成待ち
+                        （``tts_pending: true``・パス1.2で合成する・ADR-011）
             context:    イベント時点の戦況サマリー（台本パスのフィラー生成用・任意）
         """
         with self._lock:
             self._seq += 1
             seq = self._seq
         wav_name = f"{seq:04d}_{event_type}.wav"
-        (self._wav_dir / wav_name).write_bytes(wav_bytes)
         entry = {
             "seq": seq,
             "event_time": round(float(event_time), 3),
             "event_type": event_type,
             "commentary": commentary,
             "wav": f"wav/{wav_name}",
-            "duration": round(self.wav_duration(wav_bytes), 3),
         }
+        if wav_bytes is None:
+            entry["duration"] = None
+            entry["tts_pending"] = True
+        else:
+            (self._wav_dir / wav_name).write_bytes(wav_bytes)
+            entry["duration"] = round(self.wav_duration(wav_bytes), 3)
         if context:
             entry["context"] = context
         line = json.dumps(entry, ensure_ascii=False)

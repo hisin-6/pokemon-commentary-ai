@@ -15,6 +15,11 @@
         動画を解析し実況素材を出力（Bedrock代 約10〜15円/本・約20分/6分動画）
   ↓ renders/<名前>/ … manifest.jsonl（イベント実況+WAV）・timeline.jsonl（技の瞬間ログ）
                      ・states.jsonl（戦況スナップショット）・render_info.json
+パス1.2 [Windows]  scripts/synthesize_tts.py（`--tts gsv` のときだけ・2026-12-07新設・ADR-011）
+        パス1は実況文とタイミングだけを記録（tts_pending）。パイプライン終了後に
+        GPT-SoVITSでまとめて合成する（VRAM対策）。話す速さをイベントごとに変え、
+        次の実況に収まらない文は上限1.45倍まで自動で早口にする
+  ↓ manifest.jsonl の duration・wav/ が埋まる
 パス1.5 [Windows]  scripts/generate_gap_commentary.py
         無言区間を埋めるライブ風フィラーを生成（無言区間ごとに個別にBedrock呼び出し・
         2026-07-22〜: ネタバレ防止のため区間より未来の情報は
@@ -61,7 +66,8 @@
 
 | # | 工程 | 実行場所 | 性質 |
 |---|------|---------|------|
-| ① | パス1（解析＋素材） | Windows（要SBV2サーバー or VOICEVOX） | **機械的**（コマンド1つ） |
+| ① | パス1（解析＋素材） | Windows（要SBV2サーバー or VOICEVOX。`--tts gsv`はTTSサーバー不要） | **機械的**（コマンド1つ） |
+| ①.2 | パス1.2（音声合成・`--tts gsv`のときだけ） | Windows（要GPT-SoVITSサーバー） | **機械的**（コマンド1つ） |
 | ② | パス1.5（フィラー生成） | Windows（要SBV2サーバー or VOICEVOX・EC2） | **機械的**（コマンド1つ） |
 | ②.5 | パス1.6（予測→回収・任意） | Windows（要SBV2サーバー or VOICEVOX・EC2） | **機械的**（コマンド1つ・材料が無ければ0件で正常終了） |
 | ②.7 | パス1.7（重複確認・改善・任意） | WSL（目視）＋Windows（音声再合成） | **半自動**: 3つのjsonlを時刻順にマージして目視、フィラーが直前の本編実況を言い直していないか確認。見つかったら文言を書き換えて`resynthesize_fillers.py`で音声を合わせる |
@@ -155,6 +161,39 @@ venv\Scripts\python.exe scripts\team_preview_gui.py --render-dir renders\<動画
 - **当面はアバター（四国めたんVRM）と声（くれぴ）が一致しないが了承済み**（2026-11-30・しばらく動画は
   アップロードしない）。アバター無しでパス2まで作っておき、3Dモデル完成後に
   `play_and_animate_avatar.py`で録画→`--avatar-video`付きでパス2だけやり直せばよい
+
+### GPT-SoVITS（`--tts gsv`・2026-12-07〜・ADR-011・既定はまだsbv2）
+
+- SBV2より滑らか（同じ305クリップでv4をLoRA学習）。WORLD後加工をやめてlibrosaで高さを上げるので
+  ノイズも少ない。**既定エンジンは動画1本で通し確認するまで`sbv2`のまま**（ユーザー判断）
+- **パス1ではTTSサーバーを起動しない**。`--tts gsv`のパス1は実況文とタイミングだけを
+  `manifest.jsonl`に書く（`tts_pending: true`・`duration: null`・WAVなし）。OCR/YOLO/ローカルLLMと
+  GPT-SoVITSが同時にVRAMに載らないようにするため（gemma2フォールバック発火時の10GB超過対策）
+- ライブモード（`--input`/`--render-out`なし）で`--tts gsv`を指定すると初期化時に止まる
+- パス1が終わったら、GPT-SoVITSサーバーを起動（待機約2.6GB・合成中ピーク約4.2GB）:
+  ```
+  C:\Users\rotat\GPT-SoVITS\GPT-SoVITS-v2pro-20250604\runtime\python.exe scripts\gsv_server.py
+  ```
+  `GPT-SoVITSサーバー起動: http://127.0.0.1:5200` が出たら、パス1.2を実行:
+  ```
+  venv\Scripts\python.exe scripts\synthesize_tts.py renders\<動画名>
+  ```
+  - `--dry-run`: 速さの予定だけ表示（サーバー不要）／`--force`: 合成済みも作り直す
+  - 1件ごとにmanifestへ書き戻すので、途中で止まっても再実行で残りだけ合成する
+  - 1文あたり音声の長さとほぼ同じ時間がかかる（約46文で約5分）
+- 話す速さ（`src/output/speech_tempo.py`）: イベント別の基本値（普段1.25・開始1.2・気絶1.35等）＋
+  実況文の言葉（「急所」「ばつぐん」「やった」・「！」2個以上→1.45／「ピンチ」「まずい」「……」→1.05）。
+  さらに次の実況までの時間（−0.3秒）に収まらない文は上限1.45まで速くして合成し直す。
+  結果は`manifest.jsonl`の`tts_speed`に残る
+- パス1.5/1.6/`resynthesize_fillers.py`は`render_info.json`の`tts_engine`に従ってGPT-SoVITSを使う
+  （フィラーは基本1.2・予測1.2・回収1.3＋言葉の手がかり。**尺合わせの自動早口はパス1.2だけ**）
+- 出力は48kHz（SBV2=44.1kHz・VOICEVOX=24kHz）。混ぜるとパス2が止まるのは従来どおり
+- 学習済みモデル・お手本・高さ等は`gsv_server.py --help`（既定: SoVITS e8＋GPT e15・
+  お手本`レコーディング (28)-11.wav`・高さ×1.15・seed固定1234）
+- 単体のWAVを再生機器で聴くと文頭が欠けて聞こえることがある（Bluetooth等の頭切れ）が、
+  完成動画では起きない。サーバーは先頭の無音を0.2秒にそろえている
+- 今後: 感情別のお手本（`docs/manual/voice-reference-recording-script.md`の録音待ち）・
+  ポケモン名のアクセント辞書（OpenJTalkが「ガブリアス」を「ガブリ＋アス」に区切る）
 
 ### パス1（Windows PowerShell）
 
@@ -467,6 +506,7 @@ fillers.jsonl を直接編集してパス2を再実行する（音声再合成�
 
 | 地雷 | 症状 | 回避/対処 |
 |------|------|-----------|
+| `--tts gsv`でパス1.2を飛ばした | パス1.5/1.6/パス2が「音声合成待ちの実況が N 件あります」で止まる（2026-12-07〜） | `synthesize_tts.py`を実行してから再実行（`render_commentary_video.load_manifest`が`tts_pending`を検出して止める＝音声の長さが無いとフィラー配置も合成もできないため） |
 | VOICEVOX未起動でパス1/1.5 | 素材0件（Bedrock代だけ消える） | 実行前に必ず起動。パス1はログ末尾のレンダサマリーで検知。SBV2（既定）は未起動ならパス1が初期化時点でエラー停止する（2026-11-30〜） |
 | server.py変更後の未デプロイ/未再起動 | `/api/script` 404 | WinSCPで転送→`sudo systemctl restart pokemon-api`（gunicornは自動リロードしない） |
 | Bedrock read_timeout | `/api/script` 504 | vision=5秒/script=60秒に分離済み（`bedrock_script`）。scriptを重くしたら`BEDROCK_SCRIPT_TIMEOUT_SEC`を見直す。2026-07-22〜: `/api/script`は無言区間1つ分だけを処理する設計になり1リクエストあたりの生成量が減ったため、gunicorn worker timeout（30秒）に抵触するリスクはむしろ下がった |
@@ -537,6 +577,7 @@ fillers.jsonl を直接編集してパス2を再実行する（音声再合成�
 
 ## 関連ファイル
 
+- 実装（音声合成・ADR-011）: `scripts/gsv_server.py`・`src/output/gsv_client.py`・`src/output/speech_tempo.py`・`scripts/synthesize_tts.py`（パス1.2）・`src/output/tts_factory.py`（`is_deferred_engine`/`generate_wav_for_event`）。テスト: `tests/test_gsv_tts.py`
 - 実装: `src/output/render_sink.py`（パス1素材出力）・`src/pipeline.py`（`_record_panel_state`/`_render_context`/瞬間ログフック/`BattleStateTracker.fainted_names`・`diff_fainted_side`/`_load_team_preview_hint`）・`src/api/server.py`（`/api/script`・プロンプト・`_build_script_prompt`のmode="predict"/`_build_payoff_prompt`）・`scripts/generate_gap_commentary.py`・`scripts/generate_predictions.py`（予測→回収・2026-08-21新設）・`scripts/render_commentary_video.py`（`load_predictions`）・`scripts/generate_thumbnail.py`（サムネイル自動生成）・`scripts/generate_chapters.py`
 （YouTubeチャプター自動生成）・`scripts/render_bubble_overlay.py`（プレイヤーの吹き出し・v2d）
 ・`scripts/play_commentary_track.bat`（アバター録画用wav再生・Windows）・`scripts/play_and_animate_avatar.py`（表情連動版wav再生・Windows・改善ロードマップ③）

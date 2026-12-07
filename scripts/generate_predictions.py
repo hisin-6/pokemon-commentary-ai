@@ -40,7 +40,7 @@ import requests
 
 # 同ディレクトリのパス2実装からmanifest読み込みを再利用
 sys.path.insert(0, str(Path(__file__).parent))
-from render_commentary_video import load_manifest  # noqa: E402
+from render_commentary_video import PendingTTSError, load_manifest  # noqa: E402
 
 # プロジェクトルート（src.* のインポート用）
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -297,7 +297,7 @@ def synthesize_predictions(render_dir: Path, items: list, voicevox_url: str,
     items: [{"time": .., "text": .., "event_type": "prediction"/"prediction_payoff"}, ...]
     """
     from src.output.render_sink import RenderSink
-    from src.output.tts_factory import create_tts_client
+    from src.output.tts_factory import create_tts_client, generate_wav_for_event
 
     kwargs = {"voicevox_url": voicevox_url, "speaker": speaker}
     if sbv2_url:
@@ -307,7 +307,7 @@ def synthesize_predictions(render_dir: Path, items: list, voicevox_url: str,
     wav_dir.mkdir(exist_ok=True)
     entries = []
     for i, item in enumerate(items, 1):
-        wav_bytes = client.generate_wav(item["text"])
+        wav_bytes = generate_wav_for_event(client, item["text"], item["event_type"])
         wav_name = f"p{i:04d}_{item['event_type']}.wav"
         (wav_dir / wav_name).write_bytes(wav_bytes)
         entry = {
@@ -348,7 +348,11 @@ def main(argv=None) -> int:
         logger.error("manifest.jsonl が見つかりません: %s", render_dir)
         return 1
 
-    entries = load_manifest(render_dir)
+    try:
+        entries = load_manifest(render_dir)
+    except PendingTTSError as e:
+        logger.error("%s", e)
+        return 1
     items = []  # 各予測系統が成功したぶんの{time,text,event_type}をここへ集約
 
     # ── 条件系予測（場のコンディション・2026-08-21）──────────────────────

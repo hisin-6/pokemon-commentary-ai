@@ -27,7 +27,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.output.render_sink import RenderSink
-from src.output.tts_factory import create_tts_client, engine_from_render_info
+from src.output.tts_factory import (
+    create_tts_client,
+    engine_from_render_info,
+    generate_wav_for_event,
+)
 
 
 def parse_edit(raw: str) -> tuple[int, str]:
@@ -93,7 +97,7 @@ def main(argv=None) -> int:
     for seq, new_text in edits.items():
         row = by_seq[seq]
         old_text = row["commentary"]
-        wav_bytes = client.generate_wav(new_text)
+        wav_bytes = generate_wav_for_event(client, new_text, "filler")
         wav_path = wav_dir / Path(row["wav"]).name
         wav_path.write_bytes(wav_bytes)
         row["commentary"] = new_text

@@ -26,6 +26,7 @@ import requests
 # 同ディレクトリのパス2実装からスケジューリング系を再利用
 sys.path.insert(0, str(Path(__file__).parent))
 from render_commentary_video import (  # noqa: E402
+    PendingTTSError,
     dedupe_entries,
     load_manifest,
     probe_duration,
@@ -215,7 +216,7 @@ def synthesize_fillers(render_dir: Path, fillers: list, voicevox_url: str,
                        sbv2_url: str | None = None) -> list:
     """フィラーを音声合成（パス1と同じエンジン）でWAV化し fillers.jsonl のエントリ列を返す。"""
     from src.output.render_sink import RenderSink
-    from src.output.tts_factory import create_tts_client
+    from src.output.tts_factory import create_tts_client, generate_wav_for_event
 
     kwargs = {"voicevox_url": voicevox_url, "speaker": speaker}
     if sbv2_url:
@@ -225,7 +226,7 @@ def synthesize_fillers(render_dir: Path, fillers: list, voicevox_url: str,
     wav_dir.mkdir(exist_ok=True)
     entries = []
     for i, f in enumerate(fillers, 1):
-        wav_bytes = client.generate_wav(f["text"])
+        wav_bytes = generate_wav_for_event(client, f["text"], "filler")
         wav_name = f"f{i:04d}_filler.wav"
         (wav_dir / wav_name).write_bytes(wav_bytes)
         entry = {
@@ -276,7 +277,11 @@ def main(argv=None) -> int:
     tts_engine = engine_from_render_info(info)
 
     # イベント実況の確定スケジュール（パス2と同じ手順）からギャップを検出
-    entries = load_manifest(render_dir)
+    try:
+        entries = load_manifest(render_dir)
+    except PendingTTSError as e:
+        logger.error("%s", e)
+        return 1
     kept, _ = dedupe_entries(entries)
     scheduled, _ = schedule_entries(kept)
     video = resolve_video_path(info["video"])

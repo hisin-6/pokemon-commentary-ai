@@ -32,6 +32,10 @@ C:\Users\rotat\Style-Bert-VITS2\venv\Scripts\python.exe scripts\sbv2_server.py
 （Bedrock代はかからない）。VOICEVOX（四国めたん）で作りたいときは、VOICEVOXを起動して
 下のコマンドに `--tts voicevox` を付ける。②以降はパス1と同じエンジンが自動で使われる。
 
+**GPT-SoVITS（`--tts gsv`・2026-12-07〜・ADR-011）で作るとき**は、パス1ではTTSサーバーを
+**起動しない**（パス1は実況文とタイミングだけを記録する）。下のコマンドに `--tts gsv` を付けて実行し、
+終わったら次の「①.2 パス1.2」で音声を合成する。
+
 ```powershell
 venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<録画ファイル名>.mp4" --end-model runs/detect/train_end_screen2/weights/best.pt --ec2-url http://<EC2のIP>:5000 --conf 0.3 --render-out renders/<動画名> --debug-prompts
 ```
@@ -43,7 +47,27 @@ venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<録画フ�
 のみカバーし、実況の主経路であるBedrock（EC2側）のプロンプトはこのフラグでは出ない。
 EC2側で見たい場合はサーバー起動環境の環境変数 `DEBUG_PROMPTS=1` を別途設定すること。
 
-## ② パス1.5: フィラー生成（Windows・SBV2サーバー/VOICEVOXはそのまま）
+## ①.2 パス1.2: 音声合成（`--tts gsv` のときだけ・Windows・約5分）
+
+パス1が終わってから、別のPowerShellでGPT-SoVITSサーバーを起動して、そのままにしておく
+（②・②.5もこのサーバーを使う）:
+
+```powershell
+C:\Users\rotat\GPT-SoVITS\GPT-SoVITS-v2pro-20250604\runtime\python.exe scripts\gsv_server.py
+```
+
+`GPT-SoVITSサーバー起動: http://127.0.0.1:5200` が出たら:
+
+```powershell
+venv\Scripts\python.exe scripts\synthesize_tts.py renders\<動画名>
+```
+
+✅ `パス1.2 完了: N件を合成` が出ればOK。話す速さはイベントごとに自動で変わる
+（盛り上がりは速く・ピンチはゆっくり・次の実況に収まらない文は自動で早口）。
+途中で止まっても、もう一度実行すれば残りだけ合成する。
+※ これをやらずに②や④を実行すると「音声合成待ちの実況が N 件あります」で止まる。
+
+## ② パス1.5: フィラー生成（Windows・SBV2サーバー/GPT-SoVITSサーバー/VOICEVOXはそのまま）
 
 ```powershell
 venv\Scripts\python.exe scripts\generate_gap_commentary.py renders\<動画名> --ec2-url http://<EC2のIP>:5000
@@ -96,6 +120,8 @@ VMCの3Dモデルをワイプ合成できる（詳細: `docs/design/v2c-avatar-d
 |------|------|------|
 | ①や②で素材/フィラーが0件 | VOICEVOX未起動（`--tts voicevox`時） | 起動して再実行 |
 | ①が「SBV2サーバーが起動していません」で止まる | SBV2サーバー未起動 | `scripts\sbv2_server.py` を起動して再実行 |
+| ②や④が「音声合成待ちの実況が N 件あります」で止まる | `--tts gsv` で①.2を飛ばした | ①.2（`synthesize_tts.py`）を実行してから再実行 |
+| ①.2が「GPT-SoVITSサーバーが起動していません」で止まる | GPT-SoVITSサーバー未起動 | `scripts\gsv_server.py` を起動して再実行 |
 | ②で 404 | EC2のserver.pyが古い | WinSCPで転送→`sudo systemctl restart pokemon-api` |
 | ②で 504 | Bedrock応答待ちタイムアウト | 再実行。続くならSKILL.mdの地雷リスト参照 |
 | ④でパネルが出ない | states.jsonlが無い（古い素材） | ①からやり直し |

@@ -51,8 +51,16 @@ _DEFAULT_DUCK_THRESHOLD = 0.03
 _DEFAULT_DUCK_RATIO = 8.0
 
 
+class PendingTTSError(RuntimeError):
+    """manifest.jsonl に音声合成待ち（tts_pending）の実況が残っている（ADR-011）。"""
+
+
 def load_manifest(render_dir: Path) -> list:
-    """manifest.jsonl を読み込んで event_time 昇順のリストを返す。"""
+    """manifest.jsonl を読み込んで event_time 昇順のリストを返す。
+
+    音声合成待ち（``tts_pending``・GPT-SoVITSのパス1出力）が残っていたら
+    ``PendingTTSError``。音声の長さが決まっていないと、フィラーの配置も合成もできない。
+    """
     manifest_path = render_dir / "manifest.jsonl"
     entries = []
     with manifest_path.open(encoding="utf-8") as fp:
@@ -60,6 +68,12 @@ def load_manifest(render_dir: Path) -> list:
             line = line.strip()
             if line:
                 entries.append(json.loads(line))
+    pending = sum(1 for e in entries if e.get("tts_pending"))
+    if pending:
+        raise PendingTTSError(
+            f"音声合成待ちの実況が {pending} 件あります。先にパス1.2を実行してください: "
+            f"venv\\Scripts\\python.exe scripts\\synthesize_tts.py {render_dir}"
+            "（要 GPT-SoVITSサーバー）")
     entries.sort(key=lambda e: e["event_time"])
     return entries
 
@@ -785,7 +799,11 @@ def main(argv=None) -> int:
         logger.error("manifest.jsonl が見つかりません: %s", render_dir)
         return 1
 
-    entries = load_manifest(render_dir)
+    try:
+        entries = load_manifest(render_dir)
+    except PendingTTSError as e:
+        logger.error("%s", e)
+        return 1
     kept, deduped = dedupe_entries(entries)
     scheduled, dropped = schedule_entries(kept, gap=args.gap, max_delay=args.max_delay)
     logger.info("実況 %d件 → デデュープ後 %d件 → スケジュール確定 %d件（遅延超過破棄 %d件）",

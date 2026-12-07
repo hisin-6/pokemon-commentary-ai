@@ -20,6 +20,7 @@ Sprint 5: パイプライン統合スクリプト
   - OBS仮想カメラ ON（カメラ番号 3）
   - Ollama 起動（ollama serve）
   - SBV2サーバー起動（scripts/sbv2_server.py・localhost:5100）。--tts voicevox なら VOICEVOX 起動（localhost:50021）
+  - --tts gsv（動画モード専用）はパス1でTTSサーバー不要。音声はパス1.2（scripts/synthesize_tts.py）で合成する
 """
 
 from __future__ import annotations
@@ -56,7 +57,12 @@ from src.analytics.situation_warehouse import (
 from src.commentary.phi3_client import Phi3Client
 from src.output.audio_player import AudioPlayer
 from src.output.render_sink import RenderSink
-from src.output.tts_factory import DEFAULT_TTS_ENGINE, TTS_ENGINES, create_tts_client
+from src.output.tts_factory import (
+    DEFAULT_TTS_ENGINE,
+    TTS_ENGINES,
+    create_tts_client,
+    is_deferred_engine,
+)
 from src.pokedb.classifier import CATEGORY_POKEMON, PokeClassifier
 from src.pokedb.mega_forms import get_mega_types
 from src.pokedb.team_preview import format_team_preview_hint, load_team_preview
@@ -3038,6 +3044,12 @@ def _call_bedrock_text(
         return None, None
 
 
+def _duration_label(entry: dict) -> str:
+    """レンダ素材ログ用: 音声の長さ（合成待ちなら「合成待ち」）。"""
+    duration = entry.get("duration")
+    return "合成待ち" if duration is None else f"{duration:.1f}秒"
+
+
 # ─── メインパイプライン ────────────────────────────────────────────────────────
 
 class Pipeline:
@@ -3067,15 +3079,27 @@ class Pipeline:
         sbv2_url: str | None = None,
         # 2026-11-30（ADR-010）: 音声合成エンジン。"sbv2"=Style-Bert-VITS2（既定）/
         # "voicevox"=VOICEVOX。SBV2サーバー未起動ならここで止める（重い初期化の前に確認）
+        # 2026-12-07（ADR-011）: "gsv"=GPT-SoVITS。パス1では合成しない（self._tts=None・
+        # manifest に tts_pending を残す）。パス1.2（scripts/synthesize_tts.py）でまとめて合成する
     ):
         log.info("=== パイプライン初期化 ===")
 
-        log.info("音声合成クライアント初期化（%s）...", tts_engine)
-        tts_kwargs = {"speaker": speaker}
-        if sbv2_url:
-            tts_kwargs["sbv2_url"] = sbv2_url
-        self._tts = create_tts_client(tts_engine, **tts_kwargs)
         self._tts_engine = tts_engine
+        if is_deferred_engine(tts_engine):
+            # 合成をパス1から分ける（OCR/YOLO/ローカルLLMとTTSを同時にVRAMへ載せない）。
+            # 素材出力の動画モード（後付け生成）専用。ライブは合成する場所が無いので止める
+            if not (render_out and video_path):
+                raise RuntimeError(
+                    f"--tts {tts_engine} は動画モードの素材出力（--input と --render-out）専用です"
+                    "（音声はパス1.2 scripts/synthesize_tts.py で合成します・ADR-011）")
+            log.info("音声合成（%s）はパス1.2で行う: パス1では実況文とタイミングだけを記録", tts_engine)
+            self._tts = None
+        else:
+            log.info("音声合成クライアント初期化（%s）...", tts_engine)
+            tts_kwargs = {"speaker": speaker}
+            if sbv2_url:
+                tts_kwargs["sbv2_url"] = sbv2_url
+            self._tts = create_tts_client(tts_engine, **tts_kwargs)
         self._persona = persona
 
         log.info("EasyOCR 初期化中...")
@@ -3815,6 +3839,10 @@ class Pipeline:
                 saved = self._render_sink.count
                 if saved > 0:
                     log.info("[レンダ] 素材出力完了: %d 件 → %s", saved, self._render_sink.out_dir)
+                    if self._tts is None:
+                        log.info("[レンダ] 音声はまだ合成していません。次にパス1.2を実行してください: "
+                                 "scripts/synthesize_tts.py %s（要 GPT-SoVITSサーバー）",
+                                 self._render_sink.out_dir)
                 else:
                     log.warning("[レンダ] ⚠ 実況素材が 1 件も保存されていません。"
                                 "音声合成エンジン（--tts）の起動と Bedrock（--ec2-url）の設定を確認してください。")
@@ -4998,16 +5026,17 @@ class Pipeline:
                 history.pop(0)
 
             try:
-                wav_bytes = self._tts.generate_wav(commentary)
+                # self._tts が None＝合成はパス1.2（ADR-011）。合成待ちとして記録する
+                wav_bytes = None if self._tts is None else self._tts.generate_wav(commentary)
             except Exception as e:
                 log.error(f"音声合成エラー（後付け・{self._tts_engine}）: {e}")
                 continue
 
             entry = self._render_sink.add(ev["event_time"], ev["event_type"], commentary,
                                           wav_bytes, context=ev["render_context"])
-            log.info("[レンダ][後付け] #%d %s t=%.1fs (%.1f秒) → %s",
+            log.info("[レンダ][後付け] #%d %s t=%.1fs (%s) → %s",
                      entry["seq"], ev["event_type"], entry["event_time"],
-                     entry["duration"], entry["wav"])
+                     _duration_label(entry), entry["wav"])
 
         # データウェアハウスの箱（改善ロードマップ「戦況推論強化」続き・2026-08-04）:
         # 勝敗が確定していれば記録済みの全イベント行にバックフィルする。降参終了等で
@@ -5359,8 +5388,10 @@ class Pipeline:
         def _run() -> None:
             try:
                 t0 = time.perf_counter()
-                wav_bytes = self._tts.generate_wav(commentary)
-                log.debug(f"音声合成完了 ({time.perf_counter()-t0:.2f}s): {len(wav_bytes)} bytes")
+                # self._tts が None＝合成はパス1.2（ADR-011・素材出力モード専用＝下で保存して終わる）
+                wav_bytes = None if self._tts is None else self._tts.generate_wav(commentary)
+                if wav_bytes is not None:
+                    log.debug(f"音声合成完了 ({time.perf_counter()-t0:.2f}s): {len(wav_bytes)} bytes")
             except requests.exceptions.ConnectionError:
                 log.error("音声合成エンジン（%s）に接続できません。起動を確認してください。",
                           self._tts_engine)
@@ -5373,9 +5404,9 @@ class Pipeline:
                 try:
                     entry = self._render_sink.add(event_time, event_type, commentary,
                                                   wav_bytes, context=context)
-                    log.info("[レンダ] #%d %s t=%.1fs (%.1f秒) → %s",
+                    log.info("[レンダ] #%d %s t=%.1fs (%s) → %s",
                              entry["seq"], event_type, entry["event_time"],
-                             entry["duration"], entry["wav"])
+                             _duration_label(entry), entry["wav"])
                 except Exception as e:
                     log.error(f"レンダ素材保存エラー: {e}")
                 return
@@ -6629,6 +6660,7 @@ def main() -> None:
                         help="VOICEVOX 話者 ID（デフォルト: 2 = 四国めたん・--tts voicevox 時のみ有効）")
     parser.add_argument("--tts", choices=TTS_ENGINES, default=DEFAULT_TTS_ENGINE,
                         help="音声合成エンジン（既定 sbv2＝Style-Bert-VITS2・scripts/sbv2_server.py の起動が必要。"
+                             "gsv＝GPT-SoVITS・動画モード専用・パス1では合成せずパス1.2 scripts/synthesize_tts.py で合成。"
                              "voicevox＝VOICEVOX）")
     parser.add_argument("--sbv2-url", default=None,
                         help="SBV2サーバーのURL（既定 http://localhost:5100）")

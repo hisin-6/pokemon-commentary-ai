@@ -148,3 +148,13 @@ sbv2_ab_test/03_A_raw.wav
 sbv2_ab_test/03_B_sbv2pitch.wav
 sbv2_ab_test/03_C_worldonly.wav
 sbv2_ab_test/03_D_current.wav
+
+# 声の聴き比べ・お試し合成の出力（2026-12-07・GPT-SoVITS検証。WAVのみでGit管理しない）
+/sbv2_ab_test_smooth/
+/gsv_ab_test/
+/gsv_ft_test/
+/gsv_head_test/
+/gsv_param_test/
+/gsv_speed_test/
+/gsv_talk_speed/
+/gsv_tempo_demo/
