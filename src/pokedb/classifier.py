@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,13 @@ CANDIDATE_THRESHOLD = 75   # これ以上: 低信頼度候補として採用
 # OCR断片「パワー」が「パワージェム」「パワーシェア」どちらにもWRatio=90.0で
 # 同点マッチする実測ケースを確認済み。
 _AMBIGUITY_MARGIN = 3.0
+
+# ポケモン名限定マッチ（match_pokemon_name・2026-12-09）の閾値。文脈から「ポケモン名で
+# あること」が確定している箇所（「〜を繰り出した!」「〜はたおれた!」）専用のため、
+# 全カテゴリ横断の classify() より低い点数でも採用する。その代わり2位との差を
+# 大きく要求して、どのポケモンか言い切れない読み間違いは採用しない。
+_POKEMON_ONLY_MIN_SCORE = 70.0
+_POKEMON_ONLY_MARGIN = 10.0
 
 # カテゴリ定数
 CATEGORY_POKEMON = "pokemon"
@@ -262,6 +270,52 @@ class PokeClassifier:
     def classify_batch(self, texts: list[str]) -> list[ClassifyResult]:
         """複数テキストをまとめて分類する。"""
         return [self.classify(t) for t in texts]
+
+    @staticmethod
+    def _pokemon_match_key(text: str) -> str:
+        """ポケモン名限定マッチ用の比較キー。入力とDB名の両方に同じ変換をかける。
+
+        NFKC（全角英数→半角: ポリゴンＺ⇔ポリゴンZ）＋大カナ→小カナ＋濁点除去。
+        classify() の正規化バリアントは入力側だけを変換するため、DB名側に濁点が
+        ある場合（セグレイブ）に「ゼグレイプ」のような濁点の付け外し誤読が
+        どの候補にも届かなかった（2026-12-09実機）。
+        """
+        return (unicodedata.normalize("NFKC", text)
+                .translate(_OCR_LARGE_TO_SMALL).translate(_DAKUTEN_REMOVE))
+
+    def match_pokemon_name(self, text: str) -> str | None:
+        """ポケモン名だと文脈で分かっているテキストを、ポケモン一覧だけから補正する。
+
+        「〜を繰り出した!」「〜はたおれた!」のように、メッセージの形からポケモン名と
+        確定している箇所で使う（2026-12-09新設）。classify() は技・特性・道具も
+        候補にするため、「ブブレイズ」（ソウブレイズの誤読）が道具「ブレイズカセット」に
+        負けてポケモン扱いされず、存在しないポケモンが相手の場に登録されていた。
+        champions モードでは使用可能ポケモンの一覧だけが対象になる。
+
+        Returns: 正規のポケモン名。確信を持てない場合は None。
+        """
+        if not text or not self._pokemon:
+            return None
+        keys = getattr(self, "_pokemon_keys", None)
+        if keys is None or len(keys) != len(self._pokemon):
+            keys = [self._pokemon_match_key(n) for n in self._pokemon]
+            self._pokemon_keys = keys
+        query = self._pokemon_match_key(text)
+        matches = process.extract(query, keys, scorer=fuzz.WRatio, limit=5)
+        if not matches:
+            return None
+        _, score, idx = matches[0]
+        best = self._pokemon[idx]
+        # 2位は「別のポケモン」のうち最上位（同じキーになる別名は除外）
+        runner_up = next((m for m in matches[1:] if self._pokemon[m[2]] != best), None)
+        min_score = 95.0 if len(query) <= 3 else _POKEMON_ONLY_MIN_SCORE
+        if score < min_score:
+            return None
+        if runner_up is not None and score < 99.5 and score - runner_up[1] < _POKEMON_ONLY_MARGIN:
+            log.info("[分類] ポケモン名補正を見送り（%s: %.1f / %s: %.1f が僅差）← %s",
+                     best, score, self._pokemon[runner_up[2]], runner_up[1], text)
+            return None
+        return best
 
     def filter_pokemon_names(self, texts: list[str]) -> list[str]:
         """

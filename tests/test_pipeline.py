@@ -2340,6 +2340,30 @@ class TestBattleMessageParser:
         events = self.parser.parse(_msg_ocr("ゆけっ!", "ガブリアス!"))
         assert ("switch_in", "ガブリアス") in self._types(events)
 
+    def test_switch_in_ignores_noise_before_yuke(self):
+        """「ゆけっ!」の手前のノイズを名前として拾わない（実機2026-12-09_16-31-25:
+        「ダル ゆけっ! ひとになれてる ライチュウ!」で「ダル」を自分の繰り出しとして
+        登録しようとしていた）。"""
+        events = self.parser.parse(_msg_ocr("ダル", "ゆけっ!", "ひとになれてる", "ライチュウ!"))
+        types = self._types(events)
+        assert ("switch_in", "ライチュウ") in types
+        assert ("switch_in", "ダル") not in types
+
+    @pytest.mark.parametrize("tokens,expected", [
+        (("ゆけっ!", "オオニュー", "ラ!"), "オオニューラ"),
+        (("ゆけっ!", "ひとになれてる", "リザ", "ドン!"), "リザドン"),
+    ])
+    def test_switch_in_joins_short_trailing_fragment(self, tokens, expected):
+        """OCRが名前を途中で区切った場合、2文字以下の切れ端を直前とつなげる
+        （実機2026-12-09_17-02-58: 「ゆけっ! オオニュー ラ!」で「ラ」を拾っていた）。"""
+        events = self.parser.parse(_msg_ocr(*tokens))
+        assert ("switch_in", expected) in self._types(events)
+
+    def test_switch_in_name_before_yuke_still_works(self):
+        """後ろに名前が無い旧形式「〇〇、ゆけ」は従来どおり前の名前を拾う。"""
+        events = self.parser.parse(_msg_ocr("ガブリアス、ゆけ"))
+        assert ("switch_in", "ガブリアス") in self._types(events)
+
 
 class TestGetOrCreateDakutenAbsorption:
     """_get_or_create: 濁点ゆらぎ吸収（2026-09-07新設）。

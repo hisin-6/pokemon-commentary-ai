@@ -890,3 +890,32 @@ class TestGeneratePosthocCommentary:
             "SELECT match_id FROM situations WHERE match_id = ?", (match_id,)).fetchall()
         conn.close()
         assert len(rows) == 1  # フォルダ名を変えて2回実行しても1行だけ残る
+
+    def test_record_only_writes_db_without_generating_commentary(self, tmp_path, monkeypatch):
+        """--record-only（2026-12-09）: 戦況DBには記録するが、Bedrock/Phi-3の実況生成・
+        音声合成・manifest追記は行わない。勝敗のバックフィルは通常どおり行う。"""
+        p = self._make_pipeline(tmp_path)
+        p._record_only = True
+        p._tts = None
+        p._battle_result = "勝ち"
+        p._pending_render_events = [
+            {"event_time": 1.0, "event_type": "battle_start", "game_state": {"ocr_text": ""},
+             "battle_context": {"turn": "1", "weather": "あめ"}, "move_log": [],
+             "render_context": None},
+            {"event_time": 30.0, "event_type": "move_used", "game_state": {"ocr_text": ""},
+             "battle_context": {"turn": "2"}, "move_log": ["T2:じしん"], "render_context": None},
+        ]
+        bedrock = MagicMock(return_value=("呼ばれてはいけない", "a"))
+        monkeypatch.setattr(pipeline_module, "_call_bedrock_text", bedrock)
+
+        p._generate_posthoc_commentary()
+
+        bedrock.assert_not_called()
+        p._phi3.generate_commentary.assert_not_called()
+        assert not (tmp_path / "manifest.jsonl").exists()
+        conn = sqlite3.connect(p._situation_db_path)
+        rows = conn.execute(
+            "SELECT turn, weather, outcome FROM situations WHERE match_id = ? ORDER BY id",
+            (Path(p._video_path).stem,)).fetchall()
+        conn.close()
+        assert rows == [("1", "あめ", "勝ち"), ("2", None, "勝ち")]

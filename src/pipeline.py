@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -52,6 +53,8 @@ from src.analytics.situation_warehouse import (
     DEFAULT_DB_PATH as _SITUATION_DEFAULT_DB_PATH,
     backfill_outcome,
     clear_match,
+    count_match_situations,
+    record_match,
     record_situation,
 )
 from src.commentary.phi3_client import Phi3Client
@@ -1078,6 +1081,12 @@ class BattleMessageParser:
         r'|ゆけ\S*\s+([^!！]{2,40})'                # 「ゆけつ！ (げんきいっぱいの/二つ名) 〇〇！」
         r'|(.{2,12})が\s*とびだした'                 # 「〇〇が とびだした」
     )
+    # 「ゆけっ! (二つ名) 〇〇!」形式（名前が後ろ・文末の！まで読めているもの）。
+    # _SWITCH_IN_RE は左から最初に当たった位置を採るため、メッセージ枠の手前に
+    # ノイズ（実機2026-12-09: 「ダル ゆけっ! ひとになれてる ライチュウ!」）があると
+    # 旧パターン「〇〇、ゆけ」が先に当たってノイズを名前として拾っていた。
+    # この形が読めている時はこちらを優先する
+    _SWITCH_IN_AFTER_RE = re.compile(r'ゆけ\S*\s+([^!！]{2,40})[!！]')
     # 相手がポケモンを繰り出すメッセージ: 「〇〇をくりだした！」
     # OCR誤読バリアント: くりだした → くゆだした（り→ゆ誤読）等に対応
     # トークン間スペース対応: 「ウルガモスを くゆだした」のようにスペース区切りでも捕捉
@@ -1189,8 +1198,18 @@ class BattleMessageParser:
                     if not dup:
                         _emit("faint", name)
 
+            m_after = self._SWITCH_IN_AFTER_RE.search(text)
             m = self._SWITCH_IN_RE.search(text)
-            if m:
+            if m_after:
+                tokens = m_after.group(1).split()
+                if tokens:
+                    name = tokens[-1]
+                    # OCRが名前を途中で区切った「オオニュー ラ!」「リザ ドン!」は、
+                    # 2文字以下の切れ端を直前のトークンとつなげる（2026-12-09）
+                    if len(name.rstrip('！!」、')) <= 2 and len(tokens) >= 2:
+                        name = tokens[-2] + name
+                    _emit("switch_in", name)
+            elif m:
                 switch_in_name = m.group(1) or m.group(2) or m.group(3) or ""
                 if m.group(2):
                     # group2は「(二つ名) 種族名」の複数トークンをまとめて捕捉している
@@ -3081,11 +3100,21 @@ class Pipeline:
         # "voicevox"=VOICEVOX。SBV2サーバー未起動ならここで止める（重い初期化の前に確認）
         # 2026-12-07（ADR-011）: "gsv"=GPT-SoVITS。パス1では合成しない（self._tts=None・
         # manifest に tts_pending を残す）。パス1.2（scripts/synthesize_tts.py）でまとめて合成する
+        record_only: bool = False,
+        # 2026-12-09: 戦況DB（data/battle_situations.sqlite）への記録だけを行う（--record-only）。
+        # 動画スキャンは通常どおり行い、実況文の生成（Bedrock/Phi-3）と音声合成はしない
     ):
         log.info("=== パイプライン初期化 ===")
 
+        self._record_only = record_only
+        if record_only and not (render_out and video_path):
+            raise RuntimeError("--record-only は動画モード（--input）専用です")
+
         self._tts_engine = tts_engine
-        if is_deferred_engine(tts_engine):
+        if record_only:
+            log.info("[DB記録のみ] 実況文の生成と音声合成は行わず、戦況DBへの記録だけを行う")
+            self._tts = None
+        elif is_deferred_engine(tts_engine):
             # 合成をパス1から分ける（OCR/YOLO/ローカルLLMとTTSを同時にVRAMへ載せない）。
             # 素材出力の動画モード（後付け生成）専用。ライブは合成する場所が無いので止める
             if not (render_out and video_path):
@@ -3217,6 +3246,9 @@ class Pipeline:
         # _recent_sendoutsは60秒トリム＋試合毎クリアがあるため後付け生成では使えず、
         # 全動画分を保持する専用の履歴を別に持つ
         self._sendout_history: list[tuple[float, str, str]] = []  # (動画内時刻, "player"/"opponent", 名前)
+        # 戦況DBの行動ログ（actionsテーブル・2026-12-09）。技・繰り出し・気絶・メガシンカを
+        # 動画全体で蓄積する（_move_log は直近8件しか持たないため別に持つ）
+        self._action_log: list[dict] = []
         # faint保留送信: faintイベントのBedrockを即送信せず次のmove_usedで統合する
         self._pending_faint_state: dict | None = None
         self._pending_faint_battle_context: dict | None = None
@@ -3263,6 +3295,7 @@ class Pipeline:
         except FileNotFoundError as e:
             log.warning("PokeDB が見つからないため手動フィルターで動作: %s", e)
             self._classifier = None
+        self._game_mode = game_mode
 
         log.info("=== 初期化完了 ===")
 
@@ -3833,7 +3866,15 @@ class Pipeline:
             if self._posthoc_mode and self._pending_render_events:
                 self._generate_posthoc_commentary()
             # レンダリング素材出力のサマリー（音声合成スレッドの完了を待ってから集計）
-            if self._render_sink is not None:
+            if getattr(self, "_record_only", False):
+                if self._video_path:
+                    match_id = Path(self._video_path).stem
+                    log.info("[DB記録のみ] 完了: match_id=%s %d行（勝敗: %s）→ %s",
+                             match_id,
+                             count_match_situations(match_id, db_path=self._situation_db_path),
+                             getattr(self, "_battle_result", None) or "未検出",
+                             self._situation_db_path)
+            elif self._render_sink is not None:
                 if self._speech_thread is not None:
                     self._speech_thread.join(timeout=30)
                 saved = self._render_sink.count
@@ -3950,6 +3991,7 @@ class Pipeline:
                 else:
                     self._battle_tracker.mark_on_field_by_name(name)
             self._recent_sendouts.clear()
+            self._log_starting_lineup()
 
         # battle_start が OCR品質不足でスキップされた場合のフォールバック
         # バトルイベントが来た時点でアクティブ化（遅延起動）。
@@ -3971,6 +4013,7 @@ class Pipeline:
                     self._battle_tracker.mark_on_field_by_name(name)
                     log.info("[戦況] 遅延登録: 自分 %s（battle_start フォールバック）", name)
                 self._pre_battle_player.clear()
+            self._log_starting_lineup()
 
         faint_side: str | None = None
         inferred_faints: list[str] = []
@@ -4995,6 +5038,10 @@ class Pipeline:
                 if skip_event:
                     continue
             self._record_situation_snapshot(match_id, ev)
+            # --record-only（2026-12-09）: DBに記録したら実況生成には進まない
+            # （getattr: テストが部分構築のPipelineでこのメソッドを呼ぶため）
+            if getattr(self, "_record_only", False):
+                continue
             bedrock_commentary, bedrock_analysis = _call_bedrock_text(
                 self._ec2_url, ev["game_state"], ev["event_type"], history,
                 ev["battle_context"], self._classifier, ev["move_log"],
@@ -5047,6 +5094,15 @@ class Pipeline:
                 backfill_outcome(match_id, battle_result, db_path=self._situation_db_path)
             except Exception as e:
                 log.warning(f"戦況ウェアハウス勝敗バックフィルエラー: {e}")
+        # 試合サマリーと行動ログ（2026-12-09・対戦傾向の分析用）
+        if match_id:
+            try:
+                match, actions = self._build_match_record(match_id)
+                record_match(match, actions, db_path=self._situation_db_path)
+                log.info("[戦況ウェアハウス] 試合サマリーと行動ログを記録: 行動%d件%s",
+                         len(actions), "（同名ミラー戦）" if match["mirror"] else "")
+            except Exception as e:
+                log.warning(f"戦況ウェアハウス 試合サマリー記録エラー: {e}")
 
     # データウェアハウスの箱の既定保存先。テストでは実データを汚さないよう
     # インスタンス属性 self._situation_db_path で上書きすること（tmp_path等）。
@@ -5156,6 +5212,7 @@ class Pipeline:
             slot.mega_evolved = True
             side = "player" if slot in self._battle_tracker._player else "opponent"
             log.info("[戦況] %s メガシンカ検出（%s）", slot.name, side)
+            self._record_action("mega_evolution", side, slot.name)
             self._dispatch_mega_evolution_commentary(slot.name, side, ocr_results, frame)
 
     def _latest_move_type_hint(self, classifier, on_field_p: list, on_field_o: list
@@ -5549,48 +5606,198 @@ class Pipeline:
             if not (history and history[-1][1:] == (side, name)
                     and now - history[-1][0] < 15.0):
                 history.append((now, side, name))
+                self._record_action("switch_in", side, name)
+
+    _ACTION_SIDE_LABELS = {"player": "自分", "opponent": "相手", "自分": "自分", "相手": "相手"}
+
+    def _record_action(self, kind: str, side: str | None, pokemon: str,
+                       detail: str | None = None, entry: str | None = None,
+                       tentative: bool = False, turn: str | None = None) -> None:
+        """戦況DBの行動ログ（actionsテーブル・2026-12-09）に1件積む。
+
+        side は "player"/"opponent"/"自分"/"相手"/None のどれでもよい（"自分"/"相手"に揃える）。
+        entry は技ログの文字列（"T3:ガブリアスのじしん"）で、使い手の後付け修正と
+        効果タグ（_move_effectiveness）の突き合わせに使う。
+        """
+        log_ = getattr(self, "_action_log", None)
+        if log_ is None:
+            return
+        tracker = getattr(self, "_battle_tracker", None)
+        if turn is None:
+            turn = str(tracker.game_turn) if tracker is not None else None
+        log_.append({
+            "event_time": round(float(self._now()), 3),
+            "turn": turn,
+            "side": self._ACTION_SIDE_LABELS.get(side) if side else None,
+            "pokemon": pokemon,
+            "kind": kind,
+            "detail": detail,
+            "entry": entry,
+            "tentative": bool(tentative),
+        })
+
+    def _log_starting_lineup(self) -> None:
+        """バトル開始時に場にいるポケモンを行動ログの繰り出しとして積む（2026-12-09）。
+
+        先発の繰り出しメッセージは battle_start より前に出るため、事前検出キャッシュ
+        経由で登録され _note_sendout を通らないことがある（実機: 先発の繰り出しが
+        行動ログに1件も無い試合があった）。直前に同じ繰り出しを積んでいれば重複させない。
+        """
+        log_ = getattr(self, "_action_log", None)
+        if log_ is None:
+            return
+        now = self._now()
+        recent = {(a["side"], a["pokemon"]) for a in log_
+                  if a["kind"] == "switch_in" and a["event_time"] is not None
+                  and now - a["event_time"] <= self._SENDOUT_CARRYOVER_SEC}
+        tracker = self._battle_tracker
+        for side, slots in (("player", tracker._player), ("opponent", tracker._opponent)):
+            for slot in slots:
+                if slot.on_field and not slot.fainted:
+                    if (self._ACTION_SIDE_LABELS[side], slot.name) not in recent:
+                        self._record_action("switch_in", side, slot.name)
+
+    def _build_match_record(self, match_id: str) -> tuple[dict, list[dict]]:
+        """戦況DBの matches / actions に書く内容を組み立てる（2026-12-09）。"""
+        tracker = self._battle_tracker
+        actions: list[dict] = []
+        effectiveness = getattr(self, "_move_effectiveness", {})
+        faint_logged: set[tuple[str, str]] = set()
+        for a in getattr(self, "_action_log", []):
+            row = {k: a.get(k) for k in ("event_time", "turn", "side", "pokemon", "kind", "detail")}
+            row["tentative"] = 1 if a.get("tentative") else 0
+            entry = a.get("entry")
+            if entry:
+                # 使い手を後付け修正した技は、修正後の文字列で効果タグが付いていることがある
+                fixed = f"{entry.split(':', 1)[0]}:{a.get('pokemon')}の{a.get('detail')}"
+                row["effectiveness"] = effectiveness.get(entry) or effectiveness.get(fixed)
+            if a.get("kind") == "faint":
+                faint_logged.add((a.get("side"), a.get("pokemon")))
+            actions.append(row)
+        # 繰り出しが1件も記録されていないポケモン（画面の名前表示など、メッセージ以外で
+        # 場に出たと分かったもの）は、最初の行動の直前に推定の繰り出しを補う
+        seen_switch = {(r["side"], r["pokemon"]) for r in actions if r["kind"] == "switch_in"}
+        filled: list[dict] = []
+        for row in actions:
+            key = (row["side"], row["pokemon"])
+            if row["side"] and key not in seen_switch:
+                seen_switch.add(key)
+                filled.append({"event_time": row["event_time"], "turn": row["turn"],
+                               "side": row["side"], "pokemon": row["pokemon"],
+                               "kind": "switch_in", "detail": None,
+                               "effectiveness": None, "tentative": 1})
+            filled.append(row)
+        actions = filled
+        # 気絶メッセージを取りこぼしてHPなど別経路で気絶が確定したポケモンも行動ログに残す
+        # （時刻は分からないのでNULL・末尾に置く）
+        for side_label, slots in (("自分", tracker._player), ("相手", tracker._opponent)):
+            for slot in slots:
+                if slot.fainted and (side_label, slot.name) not in faint_logged:
+                    actions.append({"event_time": None, "turn": None, "side": side_label,
+                                    "pokemon": slot.name, "kind": "faint", "detail": None,
+                                    "effectiveness": None, "tentative": 0})
+        for i, row in enumerate(actions, start=1):
+            row["seq"] = i
+
+        def _names(side: str) -> list[str]:
+            slots = tracker._player if side == "自分" else tracker._opponent
+            names = [s.name for s in slots]
+            for row in actions:
+                if row["side"] == side and row["kind"] == "switch_in" and row["pokemon"] not in names:
+                    names.append(row["pokemon"])
+            return names
+
+        player_team, opponent_team = _names("自分"), _names("相手")
+        preview = None
+        render_sink = getattr(self, "_render_sink", None)
+        if render_sink is not None:
+            preview = load_team_preview(render_sink.out_dir)
+        player_preview = (preview or {}).get("own_team") or []
+        opponent_preview = (preview or {}).get("opponent_team") or []
+        mirror = bool((set(player_team) | set(player_preview))
+                      & (set(opponent_team) | set(opponent_preview)))
+        match = {
+            "match_id": match_id,
+            "recorded_at": datetime.now().isoformat(timespec="seconds"),
+            "game_mode": getattr(self, "_game_mode", None),
+            "outcome": getattr(self, "_battle_result", None),
+            "surrendered": 1 if getattr(self, "_battle_surrendered", False) else 0,
+            "turns": tracker.game_turn,
+            "player_team": " / ".join(player_team) or None,
+            "opponent_team": " / ".join(opponent_team) or None,
+            "player_preview": " / ".join(player_preview) or None,
+            "opponent_preview": " / ".join(opponent_preview) or None,
+            "mirror": 1 if mirror else 0,
+        }
+        return match, actions
+
+    def _resolve_message_pokemon(self, raw: str) -> tuple[str | None, bool]:
+        """繰り出し/気絶メッセージから取った名前を正規のポケモン名にする（2026-12-09）。
+
+        1. classify() がポケモンと判定すればそれを使う（従来どおり）
+        2. 技・道具等に化けた/どれにも当たらない場合は、ポケモン一覧だけで補正する
+           （match_pokemon_name）。メッセージの形からポケモン名なのは確定しているため。
+           実機2026-12-09: 「ブブレイズ」（ソウブレイズの誤読）が道具に化けて存在しない
+           ポケモンとして相手の場に登録され、「ゼグレイプ」（セグレイブの誤読）は
+           どれにも当たらず気絶が反映されなかった。
+
+        Returns: (正規名 or None, classify()が高確信で一致したか)。
+            None は補正できなかった（＝存在しないポケモン名の可能性が高い）。
+            分類器が無い場合は生の名前をそのまま返す。
+        """
+        if not self._classifier:
+            return raw, False
+        result = self._classifier.classify(raw)
+        if result and result.canonical_ja and result.category == CATEGORY_POKEMON:
+            return result.canonical_ja, result.score >= 90
+        matched = self._classifier.match_pokemon_name(raw)
+        if matched:
+            log.info("[分類] メッセージのポケモン名を補正: %s → %s", raw, matched)
+            return matched, False
+        return None, False
 
     def _handle_message_event(self, ev: dict) -> None:
         """BattleMessageParser から受け取ったメッセージイベントで戦況を補完する。"""
         event_type = ev["type"]
         pokemon = ev["pokemon"]
         if event_type == "faint":
-            if not self._battle_tracker.confirm_player_faint_by_name(pokemon):
+            # 自分側は従来どおり生の名前でも照合する（補正できた場合だけ置き換える）
+            pokemon = self._resolve_message_pokemon(pokemon)[0] or pokemon
+            if self._battle_tracker.confirm_player_faint_by_name(pokemon):
+                self._record_action("faint", "player", pokemon)
+            else:
                 log.warning(f"[戦況] 気絶メッセージの帰属先が見つかりません: 自分 {pokemon}")
         elif event_type == "opponent_faint":
-            canonical = pokemon
-            confident = False
-            if self._classifier:
-                result = self._classifier.classify(pokemon)
-                if result and result.canonical_ja:
-                    canonical = result.canonical_ja
-                    confident = (result.category == CATEGORY_POKEMON
-                                 and result.score >= 90)
-            if not self._battle_tracker.confirm_opponent_faint_by_name(canonical):
+            resolved, confident = self._resolve_message_pokemon(pokemon)
+            canonical = resolved or pokemon
+            if self._battle_tracker.confirm_opponent_faint_by_name(canonical):
+                self._record_action("faint", "opponent", canonical)
+            else:
                 # 繰り出し取りこぼしで未登録のまま倒れた相手の救済。
                 # 気絶メッセージ＋DB高確信マッチの二重根拠がある場合のみ登録する
                 if confident:
                     self._battle_tracker.register_opponent_fainted(canonical)
+                    self._record_action("faint", "opponent", canonical)
                 else:
                     log.warning(f"[戦況] 気絶メッセージの帰属先が見つかりません: 相手 {canonical}")
         elif event_type == "switch_in":
-            canonical = pokemon
-            if self._classifier:
-                result = self._classifier.classify(pokemon)
-                # category未チェックで採用すると、二つ名のOCR揺れ等が偶然
-                # 技/特性/アイテム名に75点以上でマッチした場合に無関係な名前へ
-                # 化ける恐れがある（2026-09-07・opponent_faintと同じ安全策を追加）
-                if result and result.canonical_ja and result.category == CATEGORY_POKEMON:
-                    canonical = result.canonical_ja
+            # 技/特性/アイテム名には化けさせない（2026-09-07）。ポケモン一覧で補正
+            # できない名前は相手側と同じく登録しない（2026-12-09: 名前が表示される前の
+            # 「ゆけっ! ひにになれてる」で二つ名を、「オオニュー ラ!」で切れ端「ラ」を
+            # 自分のポケモンとして登録していた）
+            canonical, _ = self._resolve_message_pokemon(pokemon)
+            if canonical is None:
+                log.warning("[戦況] 自分の繰り出しを見送り: 「%s」はポケモン名として補正できない", pokemon)
+                return
             self._battle_tracker.mark_on_field_by_name(canonical)
             self._note_sendout("player", canonical)
         elif event_type == "opponent_switch_in":
-            # PokeClassifierで正規化してから相手スロットに登録
-            canonical = pokemon
-            if self._classifier:
-                result = self._classifier.classify(pokemon)
-                if result and result.canonical_ja and result.category == CATEGORY_POKEMON:
-                    canonical = result.canonical_ja
+            # PokeClassifierで正規化してから相手スロットに登録。補正できない名前は
+            # 登録しない（存在しないポケモンが相手の場に居座るのを防ぐ・2026-12-09）
+            canonical, _ = self._resolve_message_pokemon(pokemon)
+            if canonical is None:
+                log.warning("[戦況] 相手の繰り出しを見送り: 「%s」はポケモン名として補正できない", pokemon)
+                return
             self._battle_tracker.register_opponent_on_field(canonical)
             self._note_sendout("opponent", canonical)
         elif event_type == "switch_out":
@@ -6210,6 +6417,10 @@ class Pipeline:
                                 self._move_log[idx] = new_entry
                                 log.info("[技ログ] 後付け修正: %s → %s", old_entry, new_entry)
                                 break
+                        for action in getattr(self, "_action_log", []):
+                            if action.get("entry") == old_entry:
+                                action["pokemon"] = canonical
+                                action["tentative"] = False
                         self._tentative_opponent_moves.remove(tent)
 
         def _is_invalid_pokemon(name: str) -> bool:
@@ -6368,6 +6579,9 @@ class Pipeline:
                 render_sink = getattr(self, "_render_sink", None)
                 if render_sink is not None:
                     render_sink.add_moment(self._now(), "move", entry, side=move_side)
+                self._record_action("move", move_side, pokemon_name, detail=move_name,
+                                    entry=entry, tentative=tentative,
+                                    turn=str(turn_label))
                 # 技ごとの実況（move_single）: 技1つ1つに専用の実況イベントをディスパッチする。
                 # entry の重複除外（この if ブロック自体）がそのままデバウンス代わりになる。
                 # tentative（仮確定）でも実況する（取りこぼしを減らす方を優先・ユーザー決定）
@@ -6695,8 +6909,20 @@ def main() -> None:
                              "Bedrock（EC2 server.py）側のプロンプトはこのフラグでは出ない。"
                              "EC2側で見たい場合はserver.py起動環境の環境変数 DEBUG_PROMPTS=1 を"
                              "別途設定すること。")
+    parser.add_argument("--record-only", action="store_true",
+                        help="戦況DB（data/battle_situations.sqlite）への記録だけを行う（2026-12-09）。"
+                             "動画スキャンは通常どおり行うが、実況文の生成（Bedrock/Phi-3）と"
+                             "音声合成はしないので --ec2-url・TTSサーバーは不要。--input 必須。"
+                             "--render-out 省略時は renders/_record_only/<動画名> に作業用の"
+                             "素材が出る（⚠️既存の実況素材フォルダを指定すると中身が消えるので注意）")
 
     args = parser.parse_args()
+
+    if args.record_only:
+        if not args.input:
+            parser.error("--record-only には --input（動画ファイル）が必要です")
+        if not args.render_out:
+            args.render_out = str(Path("renders/_record_only") / Path(args.input).stem)
 
     if args.debug_prompts:
         logging.getLogger("src.commentary.phi3_client").setLevel(logging.DEBUG)
@@ -6720,6 +6946,7 @@ def main() -> None:
         persona=args.persona,
         tts_engine=args.tts,
         sbv2_url=args.sbv2_url,
+        record_only=args.record_only,
     )
     pipeline.run()
 

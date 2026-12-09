@@ -9,6 +9,7 @@ import pytest
 from src.analytics.situation_warehouse import (
     backfill_outcome,
     clear_match,
+    count_match_situations,
     count_situations,
     record_situation,
 )
@@ -112,3 +113,13 @@ class TestCountSituations:
         record_situation({"match_id": "m1"}, db_path=db_path)
         record_situation({"match_id": "m2"}, db_path=db_path)
         assert count_situations(db_path=db_path) == 2
+
+
+def test_count_match_situations_counts_only_that_match(tmp_path):
+    db = tmp_path / "s.sqlite"
+    assert count_match_situations("a", db_path=db) == 0  # DB未作成でも0
+    record_situation({"match_id": "a"}, db_path=db)
+    record_situation({"match_id": "a"}, db_path=db)
+    record_situation({"match_id": "b"}, db_path=db)
+    assert count_match_situations("a", db_path=db) == 2
+    assert count_match_situations("b", db_path=db) == 1

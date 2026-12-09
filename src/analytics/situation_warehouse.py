@@ -37,7 +37,47 @@ CREATE TABLE IF NOT EXISTS situations (
     outcome           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_situations_match_id ON situations(match_id);
+
+-- 1試合1行（2026-12-09追加・対戦傾向の分析用）。チーム系の列は " / " 区切り
+CREATE TABLE IF NOT EXISTS matches (
+    match_id          TEXT PRIMARY KEY,
+    recorded_at       TEXT,
+    game_mode         TEXT,
+    outcome           TEXT,     -- 勝ち/負け/NULL（未検出）
+    surrendered       INTEGER,  -- 降参で終わったら1
+    turns             INTEGER,
+    player_team       TEXT,     -- 自分の場に出たポケモン（認識できた分）
+    opponent_team     TEXT,     -- 相手の場に出たポケモン（認識できた分）
+    player_preview    TEXT,     -- 選出前の自分の6匹（team_preview.jsonがあれば）
+    opponent_preview  TEXT,     -- 選出前の相手の6匹（同上）
+    mirror            INTEGER   -- 同じ種族が両陣営にいたら1（陣営の取り違えが起きやすい）
+);
+
+-- 行動1件1行（2026-12-09追加）。kind: move/switch_in/faint/mega_evolution
+CREATE TABLE IF NOT EXISTS actions (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id          TEXT NOT NULL,
+    seq               INTEGER,  -- 試合内の発生順
+    event_time        REAL,     -- 動画内時刻（秒）。HP由来で時刻不明の気絶はNULL
+    turn              TEXT,
+    side              TEXT,     -- 自分/相手/NULL（不明）
+    pokemon           TEXT,
+    kind              TEXT,
+    detail            TEXT,     -- kind=move の技名
+    effectiveness     TEXT,     -- ばつぐん等（検出できた場合のみ）
+    tentative         INTEGER   -- 使い手が推定のままなら1
+);
+CREATE INDEX IF NOT EXISTS idx_actions_match_id ON actions(match_id);
 """
+
+_MATCH_COLUMNS = [
+    "match_id", "recorded_at", "game_mode", "outcome", "surrendered", "turns",
+    "player_team", "opponent_team", "player_preview", "opponent_preview", "mirror",
+]
+_ACTION_COLUMNS = [
+    "seq", "event_time", "turn", "side", "pokemon", "kind", "detail",
+    "effectiveness", "tentative",
+]
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -94,13 +134,18 @@ def clear_match(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> int:
     このクリアが効かず重複が残るケースがあった（動画ファイル名ベースに変更して
     解消。既存DBの過去分の重複は別途手動クリーンアップが必要）。
 
-    Returns: 削除した行数。
+    2026-12-09: matches / actions テーブルの同じ試合の行もまとめて削除する。
+
+    Returns: 削除した situations の行数。
     """
     conn = _connect(db_path)
     try:
         cur = conn.execute("DELETE FROM situations WHERE match_id = ?", (match_id,))
+        deleted = cur.rowcount
+        conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM actions WHERE match_id = ?", (match_id,))
         conn.commit()
-        return cur.rowcount
+        return deleted
     finally:
         conn.close()
 
@@ -128,5 +173,47 @@ def count_situations(db_path: Path = DEFAULT_DB_PATH) -> int:
     conn = _connect(db_path)
     try:
         return conn.execute("SELECT COUNT(*) FROM situations").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def count_match_situations(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> int:
+    """指定match_idの記録件数を返す（--record-only の完了ログ用・2026-12-09）。"""
+    if not Path(db_path).exists():
+        return 0
+    conn = _connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM situations WHERE match_id = ?", (match_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def record_match(match: dict, actions: list[dict],
+                 db_path: Path = DEFAULT_DB_PATH) -> None:
+    """1試合分の試合サマリー（matches）と行動ログ（actions）を書き込む（2026-12-09）。
+
+    同じ match_id の既存行は置き換える（再実行で重複しない）。
+    match は _MATCH_COLUMNS、actions の各要素は _ACTION_COLUMNS のキーを使う
+    （無いキーは NULL）。
+    """
+    match_id = match.get("match_id")
+    if not match_id:
+        raise ValueError("match には match_id が必須です")
+    conn = _connect(db_path)
+    try:
+        conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM actions WHERE match_id = ?", (match_id,))
+        conn.execute(
+            f"INSERT INTO matches ({', '.join(_MATCH_COLUMNS)}) "
+            f"VALUES ({', '.join('?' for _ in _MATCH_COLUMNS)})",
+            [match.get(c) for c in _MATCH_COLUMNS],
+        )
+        cols = ["match_id"] + _ACTION_COLUMNS
+        conn.executemany(
+            f"INSERT INTO actions ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            [[match_id] + [a.get(c) for c in _ACTION_COLUMNS] for a in actions],
+        )
+        conn.commit()
     finally:
         conn.close()
