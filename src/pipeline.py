@@ -857,7 +857,11 @@ class BattlePhaseClassifier:
 
         if curr == "command_select" and not self._battle_started:
             self._battle_started = True
-            self._allow_turn_start = True  # battle_start後の最初のturn_startを許可
+            # battle_start（最初のコマンド画面）＝T1の開始として扱い、T1中のturn_startは
+            # 出さない（2026-12-10）。以前はTrueにして「2匹目のコマンド画面へ切り替わる
+            # 一瞬の途切れ」でT1のturn_startを出していたが、途切れをOCRが拾わない試合では
+            # T1が始まらず、1ターン目が丸ごとturn=0扱いになっていた（実機2本）
+            self._allow_turn_start = False
             event = "battle_start"
         elif (curr == "command_select" and self._battle_started
               and prev not in ("command_select", "selection_screen", "communication")
@@ -947,6 +951,22 @@ class BattlePhaseClassifier:
 # メッセージボックスROIから「[ポケモン名]の[技名]」を抜き出す正規表現
 # 例: "バドレックスのブリザードランス！" → group(1)=バドレックス, group(2)=ブリザードランス
 _MOVE_IN_MSG_RE = re.compile(r'(.{2,12})の(.{3,15}?)(?:[！!」]|$)')
+
+# 技を「受けた側」「封じられた側」のメッセージ（2026-12-10）。
+# 「ゴリランダーは アンコールを受けた!」「ボーマンダは かなしばりで ハイパーボイスが
+# だせない!」は「Xは＋技名」の形をしているが、Xは技の使い手ではない。
+# 実機で受けた側に推定の技（アンコール/かなしばり）が付いていた（3本）
+_PASSIVE_MOVE_MSG_RE = re.compile(r'を受けた|受けている|(?:だせ|出せ|つかえ|使え)ない')
+
+
+def _has_opponent_prefix(tokens_before: list[str]) -> bool:
+    """技メッセージの使い手名の直前2トークンに「相手の」の手がかりがあるか（2026-12-10）。
+
+    チャンピオンズの相手の技は「あいて／相手の ○○の ×× !」で、ふりがな「あいて」と
+    「相手の」が別トークンになる。「相その」のような崩れ読みも拾うため「相」で始まる
+    トークンも手がかりとみなす（ポケモン名に漢字は無い）。
+    """
+    return any("相手" in t or "あいて" in t or t.startswith("相") for t in tokens_before[-2:])
 
 # OCR変形表記 → 正規技名 のマッピング
 # PokeClassifier が技として認識できない OCR 誤読・変形表記を事前に正規化する。
@@ -2131,12 +2151,15 @@ class BattleStateTracker:
                             slot.moves_used.pop(0)
                     return
 
-    def move_user_side(self, pokemon_name: str, is_opponent: bool = False) -> str | None:
+    def move_user_side(self, pokemon_name: str, is_opponent: bool = False,
+                       is_player: bool = False) -> str | None:
         """技の使い手がどちらの陣営かを返す（"自分"/"相手"・判定不能はNone）。
 
         瞬間ログ（timeline.jsonl）の陣営タグ用。同名ミラー（両陣営に同名がいる）
-        の場合は場に出ている側を優先し、両方場に出ている・どちらも出ていない
-        場合は判定不能として None を返す（誤タグよりタグ無しの方が安全）。
+        の場合は、メッセージが使い手名から始まる（is_player＝「相手の」が無い）なら
+        自分側とする（2026-12-10・実機で自分の技7件が判定不能になっていた）。
+        その手がかりも無ければ場に出ている側を優先し、両方場に出ている・どちらも
+        出ていない場合は判定不能として None を返す（誤タグよりタグ無しの方が安全）。
         """
         if is_opponent:
             return "相手"
@@ -2147,6 +2170,8 @@ class BattleStateTracker:
         if o_slots and not p_slots:
             return "相手"
         if p_slots and o_slots:
+            if is_player:
+                return "自分"
             p_on = any(s.on_field for s in p_slots)
             o_on = any(s.on_field for s in o_slots)
             if p_on != o_on:
@@ -2873,6 +2898,12 @@ def _extract_yuke_candidates(texts: list[str]) -> list[list[str]]:
 
     文末記号（！ ! 」）で終わるトークンまでで打ち切るので、同じフレームの別メッセージの
     単語は拾わない。
+
+    ダブルバトルの「ゆけっ！ (二つ名) ゴリランダー！ オオニューラ！」（2匹目は改行して
+    続く）の2匹目も別グループとして返す（2026-12-10・実機7本すべてで2匹目を取りこぼし、
+    同名ミラー戦では自分の2匹目が試合中ずっと登録されなかった）。別メッセージの単語
+    （「ガブリアスの ドラゴンクロー！」）を拾わないよう、2匹目は「名前！」か
+    「(「の」で終わらない二つ名) 名前！」の形のときだけ採用する。
     """
     words = " ".join(texts).split()
     groups: list[list[str]] = []
@@ -2880,16 +2911,35 @@ def _extract_yuke_candidates(texts: list[str]) -> list[list[str]]:
         if "ゆけ" not in w:
             continue
         cands: list[str] = []
-        for nxt in words[i + 1:i + 1 + _YUKE_LOOKAHEAD_TOKENS]:
+        end = None
+        for j in range(i + 1, min(i + 1 + _YUKE_LOOKAHEAD_TOKENS, len(words))):
+            nxt = words[j]
             if "ゆけ" in nxt:
                 break
             clean = nxt.rstrip(_SENTENCE_END_CHARS + "、")
             if len(clean) >= 2:
                 cands.append(clean)
             if nxt[-1] in _SENTENCE_END_CHARS:
+                end = j
                 break
         if cands:
             groups.append(cands)
+        if end is None:
+            continue
+        second = words[end + 1:end + 3]
+        if not second or "ゆけ" in second[0]:
+            continue  # 次の「ゆけ」は自分のグループとして上で扱う
+        if second[0][-1] in _SENTENCE_END_CHARS:
+            second = second[:1]
+        elif (len(second) == 2 and "ゆけ" not in second[1]
+                and second[1][-1] in _SENTENCE_END_CHARS
+                and not second[0].endswith("の")):
+            pass
+        else:
+            continue
+        cands2 = [c for c in (t.rstrip(_SENTENCE_END_CHARS + "、") for t in second) if len(c) >= 2]
+        if cands2:
+            groups.append(cands2)
     return groups
 
 
@@ -3854,6 +3904,10 @@ class Pipeline:
 
         except KeyboardInterrupt:
             log.info(f"終了します（総ターン数: {turn}）")
+            # 動画を最後までスキャンせずに止めた（2026-12-09）。途中までのデータで
+            # 戦況DBの同じ試合の行を上書きしないよう、後付け生成側で記録を止める
+            if self._video_path:
+                self._scan_interrupted = True
         finally:
             cap.release()
             # 保留中のbattle_startがあれば安全弁として最終戦況で確定させる
@@ -3867,7 +3921,10 @@ class Pipeline:
                 self._generate_posthoc_commentary()
             # レンダリング素材出力のサマリー（音声合成スレッドの完了を待ってから集計）
             if getattr(self, "_record_only", False):
-                if self._video_path:
+                if getattr(self, "_scan_interrupted", False):
+                    log.warning("[DB記録のみ] 途中で止めたため戦況DBは変更していません"
+                                "（この動画はもう一度最後まで回してください）")
+                elif self._video_path:
                     match_id = Path(self._video_path).stem
                     log.info("[DB記録のみ] 完了: match_id=%s %d行（勝敗: %s）→ %s",
                              match_id,
@@ -3992,6 +4049,7 @@ class Pipeline:
                     self._battle_tracker.mark_on_field_by_name(name)
             self._recent_sendouts.clear()
             self._log_starting_lineup()
+            self._start_first_turn()
 
         # battle_start が OCR品質不足でスキップされた場合のフォールバック
         # バトルイベントが来た時点でアクティブ化（遅延起動）。
@@ -4014,6 +4072,7 @@ class Pipeline:
                     log.info("[戦況] 遅延登録: 自分 %s（battle_start フォールバック）", name)
                 self._pre_battle_player.clear()
             self._log_starting_lineup()
+            self._start_first_turn()
 
         faint_side: str | None = None
         inferred_faints: list[str] = []
@@ -4828,6 +4887,10 @@ class Pipeline:
         # 効かず同じ試合が複数レコードとしてDBに残ってしまう
         # （2026-08-09発見。動画ファイル名なら再実行のたびに同一値になるため防げる）。
         match_id = Path(self._video_path).stem if render_sink is not None and self._video_path else None
+        if match_id and getattr(self, "_scan_interrupted", False):
+            # 途中で止めた動画の不完全なデータで、前回の完全な記録を消さない（2026-12-09）
+            log.warning("[戦況ウェアハウス] 動画を途中で止めたため戦況DBには記録しません: %s", match_id)
+            match_id = None
 
         # 同じ動画（match_id=動画ファイル名）の再実行に備え、記録開始前に既存行を
         # 一度だけクリアする（RenderSinkの「前回素材の自動クリア」と同じ狙い。
@@ -5609,6 +5672,9 @@ class Pipeline:
                 self._record_action("switch_in", side, name)
 
     _ACTION_SIDE_LABELS = {"player": "自分", "opponent": "相手", "自分": "自分", "相手": "相手"}
+    # 同じポケモンの気絶をこの秒数以内に重ねて拾ったら1件にまとめる（さいきのいのりで
+    # 復活して再び倒れる正当なケースは、少なくとも1ターン以上あとになる）
+    _FAINT_ACTION_DEDUP_SEC = 30.0
 
     def _record_action(self, kind: str, side: str | None, pokemon: str,
                        detail: str | None = None, entry: str | None = None,
@@ -5625,10 +5691,19 @@ class Pipeline:
         tracker = getattr(self, "_battle_tracker", None)
         if turn is None:
             turn = str(tracker.game_turn) if tracker is not None else None
+        side_label = self._ACTION_SIDE_LABELS.get(side) if side else None
+        now = float(self._now())
+        if kind == "faint" and any(
+                a["kind"] == "faint" and a["side"] == side_label and a["pokemon"] == pokemon
+                and a["event_time"] is not None
+                and now - a["event_time"] <= self._FAINT_ACTION_DEDUP_SEC
+                for a in log_):
+            # 同じ気絶メッセージを誤読違い（ゼグレイプ/ゼグレイブ）で2回拾った（2026-12-10）
+            return
         log_.append({
-            "event_time": round(float(self._now()), 3),
+            "event_time": round(now, 3),
             "turn": turn,
-            "side": self._ACTION_SIDE_LABELS.get(side) if side else None,
+            "side": side_label,
             "pokemon": pokemon,
             "kind": kind,
             "detail": detail,
@@ -5657,6 +5732,25 @@ class Pipeline:
                     if (self._ACTION_SIDE_LABELS[side], slot.name) not in recent:
                         self._record_action("switch_in", side, slot.name)
 
+    def _is_same_name_mirror(self, name: str) -> bool:
+        """自分側と相手側の両方に同じ名前のポケモンがいるか（同名ミラー戦）。"""
+        tracker = self._battle_tracker
+        return (any(s.name == name for s in tracker._player)
+                and any(s.name == name for s in tracker._opponent))
+
+    def _start_first_turn(self) -> None:
+        """バトル開始（最初のコマンド画面）をT1の開始として数える（2026-12-10）。
+
+        BattlePhaseClassifier は battle_start の直後に T1 の turn_start を出さないため、
+        ここで game_turn を 1 にする。先発の繰り出しは _log_starting_lineup で T0 として
+        先に記録済み。
+        """
+        tracker = self._battle_tracker
+        if tracker.game_turn == 0:
+            tracker.game_turn = 1
+            tracker.record_turn_snapshot()
+            log.info("[ターン] T1 開始（バトル開始）")
+
     def _build_match_record(self, match_id: str) -> tuple[dict, list[dict]]:
         """戦況DBの matches / actions に書く内容を組み立てる（2026-12-09）。"""
         tracker = self._battle_tracker
@@ -5674,13 +5768,17 @@ class Pipeline:
             if a.get("kind") == "faint":
                 faint_logged.add((a.get("side"), a.get("pokemon")))
             actions.append(row)
-        # 繰り出しが1件も記録されていないポケモン（画面の名前表示など、メッセージ以外で
-        # 場に出たと分かったもの）は、最初の行動の直前に推定の繰り出しを補う
-        seen_switch = {(r["side"], r["pokemon"]) for r in actions if r["kind"] == "switch_in"}
+        # 最初の行動より前に繰り出しが記録されていないポケモン（画面の名前表示など、
+        # メッセージ以外で場に出たと分かったもの）は、最初の行動の直前に推定の繰り出しを補う。
+        # 試合全体で繰り出しの有無を見ると、一度引っ込めて後から出し直した先発が
+        # 「繰り出し済み」扱いになり、先発の繰り出しが抜ける（2026-12-10 実機で発見）
+        seen_switch: set[tuple] = set()
         filled: list[dict] = []
         for row in actions:
             key = (row["side"], row["pokemon"])
-            if row["side"] and key not in seen_switch:
+            if row["kind"] == "switch_in":
+                seen_switch.add(key)
+            elif row["side"] and key not in seen_switch:
                 seen_switch.add(key)
                 filled.append({"event_time": row["event_time"], "turn": row["turn"],
                                "side": row["side"], "pokemon": row["pokemon"],
@@ -6427,9 +6525,12 @@ class Pipeline:
             """「相手」「あいて」等を含む名前は無効（ROI結合テキストの部分マッチ誤登録を防ぐ）"""
             return any(kw in name for kw in _INVALID_POKEMON_KEYWORDS)
 
-        def _try_register(pokemon_name: str, move_candidate: str, is_opponent: bool = False, tentative: bool = False) -> bool:
+        def _try_register(pokemon_name: str, move_candidate: str, is_opponent: bool = False,
+                          tentative: bool = False, is_player: bool = False) -> bool:
             """ポケモン名+技名候補を検証して _move_log に登録。登録したら True を返す。
             is_opponent=True の場合は update_move で相手チームのみを検索する。
+            is_player=True はメッセージが使い手名から始まる（「相手の」が無い）＝自分の技の
+            手がかり。同名ミラー戦の陣営判定にだけ使う（2026-12-10）。
             tentative=True（呼び出し元指定、またはロスター名前方一致救済経由／学習不可能技
             だった場合に内部で昇格）の場合は「（推定）」表示＋後付け修正の対象として
             _tentative_opponent_moves に記録する。
@@ -6564,8 +6665,28 @@ class Pipeline:
                 is_duplicate = True  # 使用者名がロスターと一致しない＝OCR誤読の疑い
                 break
             if is_duplicate:
+                if is_opponent and self._is_same_name_mirror(pokemon_name):
+                    # 同名ミラー戦: 先に「相手の」が読めずに登録した同じ技を、後から読めた
+                    # 「相手の」付きの読みで相手側に直す（2026-12-10）
+                    for a in getattr(self, "_action_log", []):
+                        if a.get("entry") == entry and a.get("side") != "相手":
+                            log.info("[技ログ] 「相手の」付きの再読で陣営を修正: %s（%s → 相手）",
+                                     entry, a.get("side"))
+                            a["side"] = "相手"
                 log.debug("[技ログ] 同ターン同技の重複スキップ: %s", entry)
                 return False
+            # 同じターンに技を記録済みのポケモンへの推定の技は追加しない（2026-12-10）。
+            # 1匹が1ターンに使う技は1つなので、読み欠け（「ボーマンダのーボイス」→
+            # エコーボイス）による2つ目の技と判断する。同名ミラー戦では相手側の同名個体の
+            # 技と区別できないため対象外にする
+            if tentative and not self._is_same_name_mirror(pokemon_name):
+                same_turn_moves = [
+                    e for e in self._move_log
+                    if e.startswith(f"T{turn_label}:{pokemon_name}の")]
+                if same_turn_moves:
+                    log.info("[技ログ] 同ターンに技を記録済みのため推定の技を追加しない: %s（記録済み: %s）",
+                             entry, same_turn_moves[-1])
+                    return False
             if entry not in self._move_log[-3:]:
                 self._move_log.append(entry)
                 if len(self._move_log) > self._MAX_MOVE_LOG:
@@ -6574,7 +6695,7 @@ class Pipeline:
                 # レンダーモード: 技が画面に映った瞬間の動画内時刻を記録
                 # （台本パスがライブ実況風の時刻アンカーとして使う）
                 move_side = self._battle_tracker.move_user_side(
-                    pokemon_name, is_opponent=is_opponent)
+                    pokemon_name, is_opponent=is_opponent, is_player=is_player)
                 # getattr: テストが部分構築のPipelineで_update_move_logを呼ぶため
                 render_sink = getattr(self, "_render_sink", None)
                 if render_sink is not None:
@@ -6770,7 +6891,9 @@ class Pipeline:
         _HA_SCAN_WINDOW = 4
         texts = [t[2] for t in msg_items if t[2]]  # msg_items から confidence>=0.35 のトークン
         for i, text in enumerate(texts):
-            is_opp = i > 0 and any(kw in texts[i - 1] for kw in {"相手", "あいて"})
+            is_opp = _has_opponent_prefix(texts[:i])
+            # メッセージが使い手名から始まる＝「相手の」が無い＝自分の技
+            is_own = i == 0
             if text.endswith("の"):
                 pokemon_name = text[:-1]
                 if _is_invalid_pokemon(pokemon_name):
@@ -6778,17 +6901,19 @@ class Pipeline:
                     if ("相手" in pokemon_name or "あいて" in pokemon_name) and i + 1 < len(texts):
                         _try_register_opponent_attack(texts[i + 1])
                 elif i + 1 < len(texts):
-                    _try_register(pokemon_name, texts[i + 1], is_opponent=is_opp)
+                    _try_register(pokemon_name, texts[i + 1], is_opponent=is_opp, is_player=is_own)
             elif text.endswith("は"):
                 pokemon_name = text[:-1]
                 if _is_invalid_pokemon(pokemon_name):
                     continue
+                if _PASSIVE_MOVE_MSG_RE.search("".join(texts[i + 1:i + 1 + _HA_SCAN_WINDOW])):
+                    continue  # 技を受けた側・封じられた側のメッセージ（使い手ではない）
                 for j in range(i + 1, min(i + 1 + _HA_SCAN_WINDOW, len(texts))):
                     # _MOVE_ALIAS_MAP で変形表記を先に正規化（例: 「手助けする」→「てだすけ」）
                     candidate = _MOVE_ALIAS_MAP.get(texts[j], texts[j])
                     # 末尾の助詞・句読点を除去（例: 「まもるを」→「まもる」）
                     candidate = candidate.rstrip("をにはがもでて！!」、")
-                    _try_register(pokemon_name, candidate, is_opponent=is_opp)
+                    _try_register(pokemon_name, candidate, is_opponent=is_opp, is_player=is_own)
 
         # ── スキャン2: メッセージボックスROI の結合テキスト ─────────────────
         # BattleMessageParser と同じ ROI からトークンを収集・結合し、
@@ -6805,14 +6930,15 @@ class Pipeline:
                     if "相手" in poke_name or "あいて" in poke_name:
                         _try_register_opponent_attack(m.group(2))
                 else:
-                    _try_register(poke_name, m.group(2))
+                    _try_register(poke_name, m.group(2), is_player=m.start() == 0)
 
             # ── スキャン2フォールバック: 「の」欠落対応・技名直接検索 ──────────
             # OCRが「ミライドンの」を「ミライドン」と読んだ場合に対応。
             # メッセージROIのトークンを個別に技名判定し、直前トークンをポケモン名として登録する。
             # メッセージROI内のトークンのみを対象とするため誤検出リスクが低く、
             # dense scanの状態に依存しないため技出現タイミングを問わず動作する。
-            if self._classifier:
+            if self._classifier and not _PASSIVE_MOVE_MSG_RE.search(msg_text):
+                # 受け身のメッセージは直前トークンが使い手ではない（「Xは かなしばりで」）
                 for i, (_cy, _cx, token) in enumerate(msg_items):
                     cleaned = token.rstrip("！!」、")
                     if len(cleaned) < 3:
@@ -6846,10 +6972,8 @@ class Pipeline:
                         canonical = p_result.canonical_ja or ""
                         if not canonical.startswith(prev_text):
                             continue
-                    is_opp = i > 1 and any(
-                        kw in msg_items[i - 2][2] for kw in {"相手", "あいて"}
-                    )
-                    _try_register(prev_text, cleaned, is_opponent=is_opp)
+                    is_opp = _has_opponent_prefix([t[2] for t in msg_items[:i - 1]])
+                    _try_register(prev_text, cleaned, is_opponent=is_opp, is_player=i == 1)
 
 
 # ─── エントリポイント ──────────────────────────────────────────────────────────

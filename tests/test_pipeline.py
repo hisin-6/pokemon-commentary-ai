@@ -1482,6 +1482,25 @@ class TestBattlePhaseClassifier:
         event = self.clf.detect(self._ocr_list("たたかう"))  # 同じフェーズ継続
         assert event is None
 
+    def test_no_turn_start_during_first_turn_commands(self):
+        """battle_start＝T1の開始。T1の2匹目コマンド画面への途切れでturn_startを出さず、
+        move_used後の次のコマンド画面でT2のturn_startを出す（2026-12-10）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        assert clf.detect(self._ocr_list("たたかう")) == "battle_start"
+        t["now"] = 2.0
+        clf.detect(self._ocr_list(""))                       # 1匹目→2匹目の一瞬の途切れ
+        t["now"] = 3.0
+        assert clf.detect(self._ocr_list("たたかう")) is None  # T1中なのでturn_startは出ない
+        t["now"] = 10.0
+        clf.detect(self._ocr_list("通信中"))
+        t["now"] = 11.0
+        clf.detect(self._ocr_list("通信中"))
+        t["now"] = 15.0
+        assert clf.detect(self._ocr_list("バツグンだ")) == "move_used"
+        t["now"] = 40.0
+        assert clf.detect(self._ocr_list("たたかう")) == "turn_start"  # T2
+
     def test_detect_move_used_on_communication_to_animation(self):
         """move_used は 通信待機中→バトルアニメーション の遷移で発火する（Champions方式）。
 
@@ -2658,6 +2677,83 @@ class TestTryRegisterRosterFallback:
         assert self.runner._move_log == ["T0:ドドゲザンのドゲザン"]
         assert len(self.runner._tentative_opponent_moves) == 1
         assert self.runner._tentative_opponent_moves[0]["fallback_pokemon"] == "ドドゲザン"
+
+    def test_passive_move_message_does_not_register_receiver(self):
+        """「Xは アンコールを受けた!」「Xは かなしばりで Yが だせない!」のXは使い手では
+        ないので技ログに登録しない（2026-12-10・実機3本で受けた側に推定の技が付いた）。
+        分類器のあいまい一致を模して、助詞付きの表記も技として返すモックにする。"""
+        self.runner._battle_tracker._player.append(FieldPokemon(name="ゴリランダー", on_field=True))
+        self.runner._battle_tracker._player.append(FieldPokemon(name="ボーマンダ", on_field=True))
+        self._set_classifier(
+            moves={"アンコール", "アンコールを受けた", "アンコールを受けた!",
+                   "かなしばり", "かなしばりで", "ハイパーボイス", "ハイパーボイスが"},
+            pokemon={"ゴリランダー": "ゴリランダー", "ボーマンダ": "ボーマンダ"})
+        for texts in (("ゴリランダーは", "う", "アンコールを受けた!"),
+                      ("ボーマンダは", "かなしばりで", "ハイパーボイスが", "だせない!")):
+            events = [_ocr(t, y_center=800.0) for t in texts]
+            Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self.runner._move_log == []
+
+    def test_second_tentative_move_same_turn_is_skipped(self):
+        """同じターンに技を記録済みのポケモンへ、読み欠け由来の推定の技を追加しない。
+        確定の技（学習可能・高確信）は従来どおり追加する（2026-12-10）。"""
+        self.runner._battle_tracker._player.append(FieldPokemon(name="ボーマンダ", on_field=True))
+        self._set_classifier(moves={"ハイパーボイス", "エコーボイス", "りゅうせいぐん"},
+                             pokemon={"ボーマンダ": "ボーマンダ"})
+        learnable = {"ハイパーボイス": True, "エコーボイス": False, "りゅうせいぐん": True}
+        self.runner._classifier.is_move_learnable.side_effect = lambda _p, m: learnable[m]
+        for move in ("ハイパーボイス", "エコーボイス", "りゅうせいぐん"):
+            events = [_ocr("ボーマンダの", y_center=800.0), _ocr(move, y_center=800.0)]
+            Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self.runner._move_log == ["T0:ボーマンダのハイパーボイス", "T0:ボーマンダのりゅうせいぐん"]
+
+    def test_second_tentative_move_kept_in_same_name_mirror(self):
+        """同名ミラー戦では相手側の同名個体の技かもしれないので推定の技も残す。"""
+        self.runner._battle_tracker._player.append(FieldPokemon(name="オオニューラ", on_field=True))
+        self.runner._battle_tracker._opponent.append(FieldPokemon(name="オオニューラ", on_field=True))
+        self._set_classifier(moves={"フェイタルクロー"}, pokemon={"オオニューラ": "オオニューラ"})
+        self.runner._classifier.is_move_learnable.return_value = False  # 推定の技にする
+        self.runner._move_log = ["T0:オオニューラのインファイト"]
+        events = [_ocr("オオニューラの", y_center=800.0), _ocr("フェイタルクロー", y_center=800.0)]
+        Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self.runner._move_log == ["T0:オオニューラのインファイト",
+                                         "T0:オオニューラのフェイタルクロー"]
+
+    def _setup_mirror(self):
+        self.runner._battle_tracker._player.append(FieldPokemon(name="オオニューラ", on_field=True))
+        self.runner._battle_tracker._opponent.append(FieldPokemon(name="オオニューラ", on_field=True))
+        self.runner._action_log = []
+        self.runner._now = lambda: 1.0
+        self._set_classifier(moves={"フェイタルクロー", "ダストシュート"},
+                             pokemon={"オオニューラ": "オオニューラ", "オニューラ": "オオニューラ"})
+        self.runner._classifier.is_move_learnable.return_value = True
+
+    def _sides(self):
+        return [(a["detail"], a["side"]) for a in self.runner._action_log if a["kind"] == "move"]
+
+    def test_mirror_message_starting_with_name_is_own_move(self):
+        """同名ミラー戦で「相手の」が無いメッセージ（使い手名から始まる）は自分の技
+        （2026-12-10・実機16-31-25で自分の技7件の陣営がNoneだった）。"""
+        self._setup_mirror()
+        events = [_ocr("オオニューラの", y_center=800.0), _ocr("フェイタルクロー!", y_center=800.0)]
+        Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self._sides() == [("フェイタルクロー", "自分")]
+
+    def test_mirror_mangled_opponent_prefix_is_opponent_move(self):
+        """「相手の」が「相その」に崩れても相手の技と判定する（実機16-31-25のダストシュート）。"""
+        self._setup_mirror()
+        events = [_ocr(t, y_center=800.0) for t in ("あいて", "相その", "オニューラの", "ダストシュート!")]
+        Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self._sides() == [("ダストシュート", "相手")]
+
+    def test_mirror_later_prefixed_read_fixes_side(self):
+        """「相手の」を読み落として自分側にした技は、後の「相手の」付きの再読で相手側に直す。"""
+        self._setup_mirror()
+        for texts in (("オオニューラの", "ダストシュート!"),
+                      ("あいて", "相手の", "オオニューラの", "ダストシュート!")):
+            Pipeline._update_move_log(self.runner, [_ocr(t, y_center=800.0) for t in texts],
+                                      is_main_ocr=True)
+        assert self._sides() == [("ダストシュート", "相手")]
 
     def test_direct_match_with_unlearnable_move_becomes_tentative(self):
         """ロスター前方一致救済を経由せず直接分類できた場合でも、そのポケモンが
@@ -4494,6 +4590,15 @@ class TestExtractYukeCandidates:
         """「！」を読み落としても、次の「ゆけ」より先は前のグループに入れない。"""
         groups = _extract_yuke_candidates(["ゆけっ リザードン ゆけっ エルフーン"])
         assert groups == [["リザードン"], ["エルフーン"]]
+
+    def test_doubles_second_pokemon_on_next_line(self):
+        """ダブルバトルの2匹目（改行して続く）も拾う（実機2026-12-09 16-40-36）。"""
+        groups = _extract_yuke_candidates(["ゆけっ!", "ひとになれてる", "ゴリランダー!", "オオニューラ!"])
+        assert groups == [["ひとになれてる", "ゴリランダー"], ["オオニューラ"]]
+
+    def test_doubles_second_pokemon_with_title(self):
+        groups = _extract_yuke_candidates(["ゆけっ!", "ゴリランダー!", "きねんびをすごした", "オオニューラ!"])
+        assert groups == [["ゴリランダー"], ["きねんびをすごした", "オオニューラ"]]
 
     def test_no_yuke(self):
         assert _extract_yuke_candidates(["たたかう", "ポケモン"]) == []

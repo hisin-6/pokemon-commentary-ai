@@ -108,6 +108,24 @@ class TestBuildMatchRecord:
         assert match["mirror"] == 1
         assert match["player_preview"] == "オオニューラ"
 
+    def test_starter_switched_back_in_later_gets_tentative_sendout(self, tmp_path):
+        """先発が後で出し直されても、最初の行動の前に推定の繰り出しを補う（2026-12-10）。"""
+        p = _pipe(tmp_path)
+        p._record_action("switch_in", "自分", "ヒードラン")
+        p._record_action("mega_evolution", "自分", "ボーマンダ")
+        p._record_action("move", "自分", "ボーマンダ", detail="ハイパーボイス")
+        p._record_action("switch_in", "自分", "ゴリランダー")
+        p._record_action("switch_in", "自分", "ボーマンダ")
+        _, actions = p._build_match_record("m")
+        assert [(a["kind"], a["pokemon"], a["tentative"]) for a in actions] == [
+            ("switch_in", "ヒードラン", 0),
+            ("switch_in", "ボーマンダ", 1),
+            ("mega_evolution", "ボーマンダ", 0),
+            ("move", "ボーマンダ", 0),
+            ("switch_in", "ゴリランダー", 0),
+            ("switch_in", "ボーマンダ", 0),
+        ]
+
     def test_tentative_move_corrected_later(self, tmp_path):
         p = _pipe(tmp_path)
         p._record_action("move", "相手", "エルフーン", detail="おいかぜ",
@@ -158,3 +176,55 @@ def test_starting_lineup_is_logged_once(tmp_path):
 
     assert [(a["side"], a["pokemon"]) for a in p._action_log] == [
         ("自分", "ボーマンダ"), ("自分", "ヒードラン"), ("相手", "ヤバソチャ")]
+
+
+def test_interrupted_scan_does_not_touch_db(tmp_path, monkeypatch):
+    """動画を途中で止めた場合、途中までのデータで前回の記録を上書きしない。"""
+    p = _pipe(tmp_path)
+    p._render_sink = RenderSink(tmp_path / "out")
+    p._video_path = str(tmp_path / "battle.mp4")
+    p._situation_db_path = tmp_path / "s.sqlite"
+    p._record_only = True
+    p._tts = None
+    p._scan_interrupted = True
+    record_match({"match_id": "battle", "outcome": "勝ち"},
+                 [{"seq": 1, "kind": "move", "detail": "前回の記録"}], db_path=p._situation_db_path)
+    p._pending_render_events = [
+        {"event_time": 1.0, "event_type": "battle_start", "game_state": {"ocr_text": ""},
+         "battle_context": {}, "move_log": [], "render_context": None},
+    ]
+    monkeypatch.setattr(pipeline_module, "_call_bedrock_text", lambda *a, **k: ("x", "a"))
+
+    p._generate_posthoc_commentary()
+
+    db = p._situation_db_path
+    assert _rows(db, "SELECT detail FROM actions") == [("前回の記録",)]
+    assert _rows(db, "SELECT COUNT(*) FROM situations") == [(0,)]
+
+
+def test_battle_start_counts_as_turn_one(tmp_path):
+    """バトル開始でT1を始め、先発の繰り出しはT0のまま記録する（2026-12-10）。"""
+    p = _pipe(tmp_path)
+    p._battle_tracker._player.append(FieldPokemon(name="ヒードラン", on_field=True))
+    p._log_starting_lineup()
+    p._start_first_turn()
+    p._record_action("mega_evolution", "自分", "ボーマンダ")
+    p._start_first_turn()  # 2回呼んでもT1のまま
+    assert p._battle_tracker.game_turn == 1
+    assert [(a["kind"], a["turn"]) for a in p._action_log] == [
+        ("switch_in", "0"), ("mega_evolution", "1")]
+
+
+def test_duplicate_faint_is_logged_once(tmp_path):
+    """同じ気絶を誤読違いで2回拾っても1件にする。時間を空けた再気絶は残す（2026-12-10）。"""
+    t = {"now": 319.5}
+    p = _pipe(tmp_path)
+    p._now = lambda: t["now"]
+    p._record_action("faint", "opponent", "セグレイブ")
+    t["now"] = 319.8
+    p._record_action("faint", "相手", "セグレイブ")
+    p._record_action("faint", "player", "セグレイブ")  # 陣営が違えば別の個体
+    t["now"] = 400.0
+    p._record_action("faint", "opponent", "セグレイブ")  # さいきのいのり後の再気絶
+    assert [(a["side"], a["event_time"]) for a in p._action_log] == [
+        ("相手", 319.5), ("自分", 319.8), ("相手", 400.0)]
