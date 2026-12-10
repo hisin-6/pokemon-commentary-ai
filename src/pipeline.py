@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import logging
 import random
 import re
+import shutil
 import sys
 import threading
 import time
@@ -66,9 +68,12 @@ from src.output.tts_factory import (
     create_tts_client,
     is_deferred_engine,
 )
-from src.pokedb.classifier import CATEGORY_POKEMON, PokeClassifier
+from src.pokedb.classifier import CATEGORY_ABILITY, CATEGORY_ITEM, CATEGORY_POKEMON, PokeClassifier
 from src.pokedb.mega_forms import get_mega_types
-from src.pokedb.team_preview import format_team_preview_hint, load_team_preview
+from src.pokedb.team_preview import (
+    TEAM_PREVIEW_FILENAME, format_team_preview_hint, load_team_preview, match_info_for_db)
+from src.analytics.match_info import find_match_info
+from src.analytics.rating_reader import read_rating_from_video
 from src.pokedb.type_chart import describe_matchup
 
 
@@ -216,6 +221,18 @@ _CHARGE_MOVE_NOTES = {
 # 同じ「技名そのもの」を直接マッチする方式に統一（2026-08-07・ユーザー判断）。
 # おいかぜは現状特性発動がないため技名検出のみで足りる。
 _TRICK_ROOM_KEYWORD = "トリックルーム"
+# フィールドの開始メッセージ（2026-12-10）。OCRは「あしもと足下にくさ草がおいしげった!」の
+# ようにふりがなが混ざるので、崩れにくい後半の語で判定する
+_FIELD_START_KEYWORDS = {
+    "おいしげ": "グラスフィールド",       # 足下に 草が おいしげった!
+    "かけめぐ": "エレキフィールド",       # 足下に 電気が かけめぐる!
+    "不思議な感じに": "サイコフィールド",  # 足下が 不思議な 感じに なった!
+    "ふしぎな感じに": "サイコフィールド",
+    "たちこめ": "ミストフィールド",       # 足下に 霧が たちこめた!
+    "立ち込め": "ミストフィールド",
+}
+# 終了メッセージ「足下の 草が 消え去った!」（OCR実例: 「足あしもとえ去ったー」）
+_FIELD_END_RE = re.compile(r"(?:足下|あしもと|足).{0,12}(?:消え去|え去っ)")
 _TAILWIND_KEYWORD = "おいかぜ"
 
 # 素早さのランクを下げる技 → 段階数（マイナス）。全て相手対象の技のみ収録
@@ -1342,6 +1359,7 @@ class BattleStateTracker:
     _SCREEN_DURATION = 5
     _TRICK_ROOM_DURATION = 5
     _TAILWIND_DURATION = 4
+    _FIELD_MAX_DURATION = 8
 
     @staticmethod
     def _fuzzy_name_match(a: str, b: str) -> bool:
@@ -1384,6 +1402,10 @@ class BattleStateTracker:
         self._screens: dict[str, tuple[str, int]] = {}       # side -> (名前, 開始turn)
         self._trick_room_start_turn: int | None = None
         self._tailwind_start_turn: dict[str, int] = {}       # side -> 開始turn
+        # フィールド（2026-12-10）。終了メッセージで消す。取りこぼしに備えて
+        # 最大ターン数（グランドコート込みの8ターン）でも切る
+        self._field: str | None = None
+        self._field_start_turn: int | None = None
 
     def _turns_left(self, start_turn: int | None, duration: int) -> int:
         """開始ターンと持続ターン数から、現在の残りターン数を逆算する（0以下なら終了扱い）。"""
@@ -2559,6 +2581,8 @@ class BattleStateTracker:
             ctx["trick_room_turns_left"] = trick_room_left
         if tailwind:
             ctx["tailwind"] = tailwind
+        if self._field and self._turns_left(self._field_start_turn, self._FIELD_MAX_DURATION) > 0:
+            ctx["field"] = self._field
         return ctx
 
 
@@ -3153,6 +3177,9 @@ class Pipeline:
         record_only: bool = False,
         # 2026-12-09: 戦況DB（data/battle_situations.sqlite）への記録だけを行う（--record-only）。
         # 動画スキャンは通常どおり行い、実況文の生成（Bedrock/Phi-3）と音声合成はしない
+        from_scan: bool = False,
+        # 2026-12-10: 保存済みのスキャン結果（scan_cache.json）から実況生成だけを行う
+        # （--from-scan・run_from_scan）。動画を読まないので EasyOCR/YOLO を載せない
     ):
         log.info("=== パイプライン初期化 ===")
 
@@ -3181,14 +3208,22 @@ class Pipeline:
             self._tts = create_tts_client(tts_engine, **tts_kwargs)
         self._persona = persona
 
-        log.info("EasyOCR 初期化中...")
-        self._reader = init_reader(gpu=gpu)
+        self._from_scan = from_scan
+        if from_scan:
+            if record_only:
+                raise RuntimeError("--from-scan と --record-only は同時に使えません")
+            log.info("[スキャン結果から生成] 動画は読まないため EasyOCR/YOLO は読み込まない")
+            self._reader = None
+            self._yolo = None
+        else:
+            log.info("EasyOCR 初期化中...")
+            self._reader = init_reader(gpu=gpu)
 
-        log.info("YoloDetector 初期化中...")
-        # 状態異常検出はテキストOCR（_sync_status_from_ocr_bbox）で代替済みのため、
-        # model未指定時はCOCO事前学習フォールバックを使わず無効化する（無駄な推論を防ぐ）。
-        self._yolo = YoloDetector(model_path=model_path, ball_model_path=ball_model_path, end_model_path=end_model_path, conf=conf,
-                                   enable_pretrained_fallback=False)
+            log.info("YoloDetector 初期化中...")
+            # 状態異常検出はテキストOCR（_sync_status_from_ocr_bbox）で代替済みのため、
+            # model未指定時はCOCO事前学習フォールバックを使わず無効化する（無駄な推論を防ぐ）。
+            self._yolo = YoloDetector(model_path=model_path, ball_model_path=ball_model_path, end_model_path=end_model_path, conf=conf,
+                                       enable_pretrained_fallback=False)
 
         log.info("Phi-3 クライアント初期化...")
         self._phi3 = Phi3Client(persona=persona)
@@ -3292,6 +3327,10 @@ class Pipeline:
         # 実際にひるんだかどうかを観測する経路が無く、LLMが安全側でひるみへの
         # 言及を避けていた（実機2026-08-23_22-15-43のfbで発覚）ための対策。
         self._flinch_history: list[tuple[float, str, str]] = []  # (動画内時刻, "自分側"/"相手側", 名前)
+        # 急所に当たった (動画内時刻, "自分側"/"相手側"/None, 名前/None)・技の結果用（2026-12-10）
+        self._critical_history: list[tuple[float, str | None, str | None]] = []
+        # 戦況DB用の重複除け: (種類, 側, 名前) → 最後に記録した動画内時刻（2026-12-10）
+        self._luck_last_seen: dict[tuple, float] = {}
         # 交代ヒント用の繰り出し履歴（2026-08-15・switch/move_used実況のタイミングずれ対策）。
         # _recent_sendoutsは60秒トリム＋試合毎クリアがあるため後付け生成では使えず、
         # 全動画分を保持する専用の履歴を別に持つ
@@ -3664,6 +3703,7 @@ class Pipeline:
                         self._update_protect_history(ocr_results)
                         self._update_miss_history(ocr_results)
                         self._update_flinch_history(ocr_results)
+                        self._update_luck_events(ocr_results)
                         self._update_battle_conditions(ocr_results)
                         self._update_mega_evolution(ocr_results, frame=frame)
                         self._update_switch_out(ocr_results)
@@ -3675,6 +3715,8 @@ class Pipeline:
                         if ability:
                             self._last_ability_msg = ability
                             log.info(f"[特性/道具] {ability}")
+                            if self._battle_active:
+                                self._record_ability_popups(ability)
                         # メッセージボックス解析（左下ROI・気絶/交代の補完）
                         for ev in self._msg_parser.parse(ocr_results):
                             log.info(
@@ -3882,6 +3924,7 @@ class Pipeline:
                         self._update_protect_history(dense_results)
                         self._update_miss_history(dense_results)
                         self._update_flinch_history(dense_results)
+                        self._update_luck_events(dense_results)
                         self._update_battle_conditions(dense_results)
                         self._update_mega_evolution(dense_results, frame=frame)
 
@@ -3918,6 +3961,8 @@ class Pipeline:
             # 動画モードの後付け実況生成（ADR-009追記）: スキャン完了後にまとめて
             # 実況文を生成する。画像は使わず、スキャン中に蓄積した構造化データのみを根拠にする。
             if self._posthoc_mode and self._pending_render_events:
+                self._read_match_rating()
+                self._save_scan_cache()
                 self._generate_posthoc_commentary()
             # レンダリング素材出力のサマリー（音声合成スレッドの完了を待ってから集計）
             if getattr(self, "_record_only", False):
@@ -4865,6 +4910,118 @@ class Pipeline:
             "交代を、今回新たに起きたことのように語らないこと"
         )
 
+    def _read_match_rating(self) -> None:
+        """録画の最後の結果画面からレートを読む（2026-12-10・戦況DBの matches 用）。
+        途中で止めたスキャンでは読まない。失敗しても後の処理は止めない
+        （スキャン済みの試合は scripts/read_ratings.py で後から読める）。"""
+        self._match_rating = None
+        if getattr(self, "_scan_interrupted", False) or not self._video_path or getattr(self, "_reader", None) is None:
+            return
+        try:
+            self._match_rating = read_rating_from_video(self._video_path, self._reader)
+        except Exception as e:
+            log.warning("[レート] 読み取りエラー: %s", e)
+
+    # 動画スキャンの結果の保存先（2026-12-10・--from-scan で実況生成だけをやり直す用）
+    SCAN_CACHE_NAME = "scan_cache.json"
+    _SCAN_CACHE_VERSION = 1
+
+    @staticmethod
+    def _json_default(obj):
+        """scan_cache.json の書き出し用: set は並べ替えたリスト、numpy の数値は Python の数値に。"""
+        if isinstance(obj, (set, frozenset)):
+            return sorted(obj, key=str)
+        if hasattr(obj, "item"):
+            return obj.item()
+        return str(obj)
+
+    def _save_scan_cache(self) -> None:
+        """後付け実況生成に必要なスキャン結果を scan_cache.json に保存する（2026-12-10）。
+
+        _generate_posthoc_commentary はイベントにヒントを書き足し、時刻も補正するので、
+        その前に呼ぶこと。途中で止めたスキャンは保存しない（不完全な結果で動画を作らない）。
+        """
+        render_sink = getattr(self, "_render_sink", None)
+        if render_sink is None or getattr(self, "_scan_interrupted", False):
+            return
+        fainted_p, fainted_o = self._battle_tracker.fainted_names()
+        cache = {
+            "version": self._SCAN_CACHE_VERSION,
+            "video": self._video_path,
+            "events": self._pending_render_events,
+            "panel_state_history": self._panel_state_history,
+            "protect_history": self._protect_history,
+            "miss_history": self._miss_history,
+            "flinch_history": self._flinch_history,
+            "sendout_history": self._sendout_history,
+            "fainted": {"player": sorted(fainted_p), "opponent": sorted(fainted_o)},
+            "battle_result": getattr(self, "_battle_result", None),
+        }
+        path = render_sink.out_dir / self.SCAN_CACHE_NAME
+        try:
+            with path.open("w", encoding="utf-8") as fp:
+                json.dump(cache, fp, ensure_ascii=False, default=self._json_default)
+            log.info("[スキャン結果] 保存: %s（イベント%d件）", path, len(self._pending_render_events))
+        except Exception as e:
+            log.warning("スキャン結果の保存エラー: %s", e)
+
+    def _load_scan_cache(self, cache_dir: Path) -> None:
+        """_save_scan_cache が保存したスキャン結果を読み込み、後付け生成の状態を復元する。"""
+        with (Path(cache_dir) / self.SCAN_CACHE_NAME).open(encoding="utf-8") as fp:
+            cache = json.load(fp)
+        if cache.get("version") != self._SCAN_CACHE_VERSION:
+            raise RuntimeError(f"scan_cache.json の形式が違います（version={cache.get('version')}）。"
+                               "--record-only か通常のパス1でスキャンし直してください")
+        self._pending_render_events = cache["events"]
+        self._panel_state_history = [(t, state) for t, state in cache["panel_state_history"]]
+        self._protect_history = [tuple(h) for h in cache["protect_history"]]
+        self._miss_history = list(cache["miss_history"])
+        self._flinch_history = [tuple(h) for h in cache["flinch_history"]]
+        self._sendout_history = [tuple(h) for h in cache["sendout_history"]]
+        # 気絶の補完（_hp_drop_observations）がスキャン終了時点の気絶状態を使うため復元する
+        tracker = self._battle_tracker
+        for name in cache["fainted"]["player"]:
+            tracker._player.append(FieldPokemon(name=name, fainted=True))
+        for name in cache["fainted"]["opponent"]:
+            tracker._opponent.append(FieldPokemon(name=name, fainted=True))
+        self._battle_result = cache.get("battle_result")
+        # 選出前チームプレビューはスキャン時の内容が入っているので、今の team_preview.json で
+        # 置き換える（スキャンの後でパス0をやっても反映される）
+        hint = getattr(self, "_team_preview_hint", "")
+        if hint:
+            for ev in self._pending_render_events:
+                if ev.get("battle_context") is not None:
+                    ev["battle_context"]["team_preview_hint"] = hint
+
+    def run_from_scan(self, cache_dir: str | Path) -> None:
+        """保存済みのスキャン結果から実況生成だけを行う（--from-scan・2026-12-10）。
+
+        戦況DBは書き換えない（スキャンした時点で記録済み）。timeline.jsonl と
+        states.jsonl はスキャン結果のフォルダからコピーする。
+        """
+        render_sink = self._render_sink
+        src_dir = Path(cache_dir)
+        # 選出前チームプレビューをスキャン側のフォルダで入力した場合はそれを使う
+        # （出力先に無いときだけコピーする。出力先で入力し直したものを優先）
+        preview_src = src_dir / TEAM_PREVIEW_FILENAME
+        preview_dst = render_sink.out_dir / TEAM_PREVIEW_FILENAME
+        if preview_src.exists() and not preview_dst.exists():
+            shutil.copyfile(preview_src, preview_dst)
+            self._team_preview_hint = self._load_team_preview_hint(render_sink)
+        self._load_scan_cache(src_dir)
+        for name in ("timeline.jsonl", "states.jsonl"):
+            if (src_dir / name).exists():
+                shutil.copyfile(src_dir / name, render_sink.out_dir / name)
+        log.info("[スキャン結果から生成] %s → %s（イベント%d件）",
+                 src_dir, render_sink.out_dir, len(self._pending_render_events))
+        if self._pending_render_events:
+            self._generate_posthoc_commentary()
+        saved = render_sink.count
+        log.info("[レンダ] 素材出力完了: %d 件 → %s", saved, render_sink.out_dir)
+        if saved and self._tts is None:
+            log.info("[レンダ] 音声はまだ合成していません。次にパス1.2を実行してください: "
+                     "scripts/synthesize_tts.py %s（要 GPT-SoVITSサーバー）", render_sink.out_dir)
+
     def _generate_posthoc_commentary(self) -> None:
         """動画モードの後付け実況生成（ADR-009追記）。
 
@@ -4887,6 +5044,9 @@ class Pipeline:
         # 効かず同じ試合が複数レコードとしてDBに残ってしまう
         # （2026-08-09発見。動画ファイル名なら再実行のたびに同一値になるため防げる）。
         match_id = Path(self._video_path).stem if render_sink is not None and self._video_path else None
+        if getattr(self, "_from_scan", False):
+            # 保存済みのスキャン結果から生成するときは、スキャンした時点で戦況DBに記録済み
+            match_id = None
         if match_id and getattr(self, "_scan_interrupted", False):
             # 途中で止めた動画の不完全なデータで、前回の完全な記録を消さない（2026-12-09）
             log.warning("[戦況ウェアハウス] 動画を途中で止めたため戦況DBには記録しません: %s", match_id)
@@ -5161,9 +5321,10 @@ class Pipeline:
         if match_id:
             try:
                 match, actions = self._build_match_record(match_id)
-                record_match(match, actions, db_path=self._situation_db_path)
-                log.info("[戦況ウェアハウス] 試合サマリーと行動ログを記録: 行動%d件%s",
-                         len(actions), "（同名ミラー戦）" if match["mirror"] else "")
+                effects = self._build_move_effects(actions)
+                record_match(match, actions, db_path=self._situation_db_path, effects=effects)
+                log.info("[戦況ウェアハウス] 試合サマリーと行動ログを記録: 行動%d件・技の結果%d件%s",
+                         len(actions), len(effects), "（同名ミラー戦）" if match["mirror"] else "")
             except Exception as e:
                 log.warning(f"戦況ウェアハウス 試合サマリー記録エラー: {e}")
 
@@ -5207,6 +5368,7 @@ class Pipeline:
                 "type_hint": battle_context.get("type_hint"),
                 "hp_player": " / ".join(hp_player_list) if hp_player_list else None,
                 "hp_opponent": " / ".join(hp_opponent_list) if hp_opponent_list else None,
+                "field": battle_context.get("field"),
             }, db_path=self._situation_db_path)
         except Exception as e:
             log.warning(f"戦況ウェアハウス記録エラー: {e}")
@@ -5671,7 +5833,8 @@ class Pipeline:
                 history.append((now, side, name))
                 self._record_action("switch_in", side, name)
 
-    _ACTION_SIDE_LABELS = {"player": "自分", "opponent": "相手", "自分": "自分", "相手": "相手"}
+    _ACTION_SIDE_LABELS = {"player": "自分", "opponent": "相手", "自分": "自分", "相手": "相手",
+                           "自分側": "自分", "相手側": "相手"}
     # 同じポケモンの気絶をこの秒数以内に重ねて拾ったら1件にまとめる（さいきのいのりで
     # 復活して再び倒れる正当なケースは、少なくとも1ターン以上あとになる）
     _FAINT_ACTION_DEDUP_SEC = 30.0
@@ -5778,7 +5941,7 @@ class Pipeline:
             key = (row["side"], row["pokemon"])
             if row["kind"] == "switch_in":
                 seen_switch.add(key)
-            elif row["side"] and key not in seen_switch:
+            elif row["side"] and row["pokemon"] and key not in seen_switch:
                 seen_switch.add(key)
                 filled.append({"event_time": row["event_time"], "turn": row["turn"],
                                "side": row["side"], "pokemon": row["pokemon"],
@@ -5794,6 +5957,7 @@ class Pipeline:
                     actions.append({"event_time": None, "turn": None, "side": side_label,
                                     "pokemon": slot.name, "kind": "faint", "detail": None,
                                     "effectiveness": None, "tentative": 0})
+        self._label_switch_ins(actions)
         for i, row in enumerate(actions, start=1):
             row["seq"] = i
 
@@ -5810,8 +5974,13 @@ class Pipeline:
         render_sink = getattr(self, "_render_sink", None)
         if render_sink is not None:
             preview = load_team_preview(render_sink.out_dir)
-        player_preview = (preview or {}).get("own_team") or []
-        opponent_preview = (preview or {}).get("opponent_team") or []
+        # 構築名・レギュレーション（ランチャーで手入力・match_info.json）と選出前の6匹
+        # （team_preview.json・自分の6匹が空なら構築名のプリセットで補う）・2026-12-10
+        manual = find_match_info(match_id, render_sink.out_dir if render_sink is not None else None)
+        info = match_info_for_db(preview, manual.get("build_name"))
+        rating = getattr(self, "_match_rating", None) or {}
+        player_preview = info["player_preview"].split(" / ") if "player_preview" in info else []
+        opponent_preview = info["opponent_preview"].split(" / ") if "opponent_preview" in info else []
         mirror = bool((set(player_team) | set(player_preview))
                       & (set(opponent_team) | set(opponent_preview)))
         match = {
@@ -5826,8 +5995,97 @@ class Pipeline:
             "player_preview": " / ".join(player_preview) or None,
             "opponent_preview": " / ".join(opponent_preview) or None,
             "mirror": 1 if mirror else 0,
+            "build_name": manual.get("build_name"),
+            "regulation": manual.get("regulation"),
+            # 録画の最後の結果画面から読んだレート（_read_match_rating）
+            "rating_before": rating.get("rating_before"),
+            "rating_after": rating.get("rating_after"),
+            "rating_delta": rating.get("rating_delta"),
         }
         return match, actions
+
+    @staticmethod
+    def _turn_number(turn) -> int | None:
+        try:
+            return int(turn)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _label_switch_ins(cls, actions: list[dict]) -> None:
+        """繰り出し（switch_in）の detail に種類を入れる（2026-12-10）。
+
+        - 先発: T0（バトル開始前）の繰り出し
+        - ひんし後: 同じ側の気絶のあと、その次のターンまでに来た繰り出し（気絶1件につき1回）
+        - 交代: それ以外（自分から交代・とんぼがえり等の交代技・だっしゅつボタン等）
+        推定で補った繰り出し（tentative）は種類が分からないので、T0以外は空のまま。
+        """
+        pending: dict[str, list[int]] = {"自分": [], "相手": []}  # 側 → 未消化の気絶のターン
+        for row in actions:
+            side = row.get("side")
+            turn = cls._turn_number(row.get("turn"))
+            if row["kind"] == "faint" and side in pending and turn is not None:
+                pending[side].append(turn)
+                continue
+            if row["kind"] != "switch_in":
+                continue
+            if turn == 0:
+                row["detail"] = "先発"
+                continue
+            if row.get("tentative"):
+                continue
+            faints = [t for t in pending.get(side, []) if turn is None or turn <= t + 1]
+            if faints:
+                pending[side] = faints[1:]
+                row["detail"] = "ひんし後"
+            else:
+                pending[side] = faints
+                row["detail"] = "交代"
+
+    # 技の結果を拾う区間を区切る行動（次の技・交代まで）
+    _EFFECT_WINDOW_BOUNDARY_KINDS = ("move", "switch_in")
+
+    def _build_move_effects(self, actions: list[dict]) -> list[dict]:
+        """戦況DBの move_effects（技の結果・2026-12-10）に書く内容を組み立てる。
+
+        actions（_build_match_record の戻り値・seq 付き）の技ごとに、技が出てから
+        次の技・交代までの区間（上限 _TARGET_HINT_MAX_WINDOW_SEC 秒）で観測した
+        HP減少・気絶・状態異常・まもる成功・命中失敗を1匹1行で返す。観測は実況の
+        「技の対象ヒント」（_compute_move_target_hint）と同じ履歴を使う。
+        単体技の対象の絞り込みはしない（分析側で side や減少量で判断する）。
+        """
+        timed = [a for a in actions if a.get("event_time") is not None]
+        effects: list[dict] = []
+        labels = self._ACTION_SIDE_LABELS
+        for i, row in enumerate(timed):
+            if row["kind"] != "move":
+                continue
+            start = row["event_time"]
+            end = start + self._TARGET_HINT_MAX_WINDOW_SEC
+            for nxt in timed[i + 1:]:
+                if nxt["kind"] in self._EFFECT_WINDOW_BOUNDARY_KINDS and nxt["event_time"] > start:
+                    end = min(end, nxt["event_time"])
+                    break
+
+            def _add(result, side=None, pokemon=None, hp_before=None, hp_after=None, detail=None):
+                effects.append({"action_seq": row["seq"], "side": labels.get(side) if side else None,
+                                "pokemon": pokemon, "result": result,
+                                "hp_before": hp_before, "hp_after": hp_after, "detail": detail})
+
+            for t, side, name in getattr(self, "_protect_history", []):
+                if start < t <= end:
+                    _add("protect", side, name)
+            if any(start < t <= end for t in getattr(self, "_miss_history", [])):
+                _add("miss")
+            for t, side, name in getattr(self, "_critical_history", []):
+                if start < t <= end:
+                    _add("critical", side, name)
+            for (side, name), (base_hp, low_hp) in (self._hp_drop_observations(start, end) or {}).items():
+                _add("faint" if low_hp <= 0 else "damage", side, name,
+                     round(base_hp, 1), round(low_hp, 1))
+            for (side, name), status in self._status_change_observations(start, end).items():
+                _add("status", side, name, detail=status)
+        return effects
 
     def _resolve_message_pokemon(self, raw: str) -> tuple[str | None, bool]:
         """繰り出し/気絶メッセージから取った名前を正規のポケモン名にする（2026-12-09）。
@@ -5991,6 +6249,7 @@ class Pipeline:
             return
         history.append((self._now(), side, name))
         log.info("[まもる成功] %s %s (t=%.1fs)", side, name, self._now())
+        self._record_action("protect", side, name)  # 戦況DBの行動ログ（2026-12-10）
 
     # 「こうげきは 外れた!」「〜に あたらなかった!」の命中失敗メッセージ。
     # まもる成功と違い攻撃側・対象名がメッセージに含まれないことが多いため、
@@ -6048,6 +6307,113 @@ class Pipeline:
             return
         history.append((self._now(), side, name))
         log.info("[ひるみ検出] %s %s (t=%.1fs)", side, name, self._now())
+        self._record_action("flinch", side, name)  # 戦況DBの行動ログ（2026-12-10）
+
+    # 「(相手の)Xの 急所に 当たった!」。OCRはふりがなが混ざる（「フシギバナのきゅうしょあ急所に」）
+    _CRITICAL_MSG_RE = re.compile(r"急所に.{0,2}当た")
+    _CRITICAL_TARGET_RE = re.compile(r"([ァ-ヴー]{2,})の[ぁ-ん]{0,6}$")
+    # 「Xは からだが しびれて 動けない!」「Xは 凍ってしまって 動けない!」
+    # 「Xは ぐうぐう 眠っている」「Xは わけも わからず 自分を 攻撃した!」
+    _IMMOBILIZED_MSG_RE = re.compile(r"([ァ-ヴー]{2,})は(.{0,16}?)(?:動けな|眠って|ねむって|わからず)")
+    _IMMOBILIZED_REASONS = (("しびれ", "まひ"), ("凍", "こおり"), ("こお", "こおり"),
+                            ("眠", "ねむり"), ("ねむ", "ねむり"), ("ぐうぐう", "ねむり"),
+                            ("わけ", "こんらん"))
+    _LUCK_DEDUP_SEC = 3.0         # 同じメッセージの複数フレームOCR対策
+    _POPUP_DEDUP_SEC = 10.0       # 特性・持ち物の発動表示は数秒出たままになる
+
+    def _seen_recently(self, key: tuple, window: float) -> bool:
+        """戦況DBの記録の重複除け。直近 window 秒以内に同じ key を記録していれば True。"""
+        last_seen = getattr(self, "_luck_last_seen", None)
+        if last_seen is None:
+            self._luck_last_seen = last_seen = {}
+        now = self._now()
+        if key in last_seen and now - last_seen[key] < window:
+            return True
+        last_seen[key] = now
+        return False
+
+    def _classify_pokemon_name(self, text: str) -> str | None:
+        classifier = getattr(self, "_classifier", None)
+        if classifier is None or not text:
+            return None
+        result = classifier.classify(_normalize_ocr_kana(text))
+        if result and result.category == CATEGORY_POKEMON and result.score >= 80:
+            return result.canonical_ja
+        return None
+
+    def _update_luck_events(self, ocr_results: list[dict]) -> None:
+        """急所・まひ等で動けなかったメッセージを戦況DBの行動ログに積む（2026-12-10・
+        負けた理由の「運」の切り分け用）。技の説明欄の「急所に当たりやすい」等を拾わないよう
+        メッセージボックスROIだけを見る。"""
+        joined = "".join(self._msg_roi_texts(ocr_results)).replace(" ", "")
+        if not joined:
+            return
+        m = self._CRITICAL_MSG_RE.search(joined)
+        if m:
+            prefix = joined[:m.start()]
+            tm = self._CRITICAL_TARGET_RE.search(prefix)
+            name = self._classify_pokemon_name(tm.group(1)) if tm else None
+            side = None
+            if name:
+                before = prefix[max(0, tm.start() - 8):tm.start()]
+                side = "相手側" if ("相手" in before or "あいて" in before) else "自分側"
+            if not self._seen_recently(("critical", side, name), self._LUCK_DEDUP_SEC):
+                self._critical_history.append((self._now(), side, name))
+                log.info("[急所] %s %s (t=%.1fs)", side, name, self._now())
+                self._record_action("critical", side, name)
+        m = self._IMMOBILIZED_MSG_RE.search(joined)
+        # 「眠ってしまった」は眠り状態になったメッセージで、動けなかったわけではない
+        # （実機17-02-58: 直後の「ぐうぐう眠っている」と二重に記録していた）
+        if m and "ひるん" not in m.group(2) and "しま" not in joined[m.end():m.end() + 3]:
+            text = m.group(0)[len(m.group(1)):]
+            reason = next((r for kw, r in self._IMMOBILIZED_REASONS if kw in text), None)
+            name = self._classify_pokemon_name(m.group(1))
+            if reason and name:
+                before = joined[max(0, m.start() - 8):m.start()]
+                side = "相手側" if ("相手" in before or "あいて" in before) else "自分側"
+                if not self._seen_recently(("immobilized", side, name), self._LUCK_DEDUP_SEC):
+                    log.info("[動けない] %s %s（%s）(t=%.1fs)", side, name, reason, self._now())
+                    self._record_action("immobilized", side, name, detail=reason)
+
+    def _record_ability_popups(self, popup: dict[str, str]) -> None:
+        """特性・持ち物の発動表示（_scan_ability_msg の結果）を戦況DBの行動ログに積む
+        （2026-12-10）。表示には使い手の名前が無いので、その側の場のポケモンから絞る:
+        特性はその特性を持てる種族が1匹だけなら（持てる種族がいなければ、メガシンカした
+        個体が1匹だけならそれ）、持ち物は場に1匹だけなら使い手にする。
+        決められなければ pokemon は空のまま記録する。"""
+        classifier = getattr(self, "_classifier", None)
+        if classifier is None:
+            return
+        labels = {"player": "自分", "opp": "相手"}
+        for popup_side, text in popup.items():
+            side = labels.get(popup_side)
+            if side is None:
+                continue
+            slots = self._battle_tracker._player if side == "自分" else self._battle_tracker._opponent
+            on_field = [p.name for p in slots if p.on_field and not p.fainted]
+            mega_on_field = [p.name for p in slots if p.on_field and not p.fainted and p.mega_evolved]
+            for token in text.split():
+                if len(token) < 3:
+                    continue
+                result = classifier.classify(_normalize_ocr_kana(token))
+                if not (result and result.category in (CATEGORY_ABILITY, CATEGORY_ITEM)
+                        and result.score >= 85):
+                    continue
+                name = result.canonical_ja
+                kind = "ability" if result.category == CATEGORY_ABILITY else "item"
+                if self._seen_recently((kind, side, name), self._POPUP_DEDUP_SEC):
+                    continue
+                if kind == "ability":
+                    owners = [n for n in on_field if classifier.can_have_ability(n, name)]
+                    if not owners:
+                        # メガシンカ後の特性はポケモンのデータに無い（実機16-24-34: メガライチュウの
+                        # エレキメイカー）。場にメガシンカした個体が1匹だけならそれを使い手にする
+                        owners = mega_on_field
+                else:
+                    owners = on_field
+                owner = owners[0] if len(owners) == 1 else None
+                log.info("[特性/道具] %s %s %s → 使い手 %s", side, kind, name, owner or "不明")
+                self._record_action(kind, side, owner, detail=name)
 
     @staticmethod
     def _msg_roi_texts(ocr_results: list[dict]) -> list[str]:
@@ -6108,6 +6474,19 @@ class Pipeline:
         if _TAILWIND_KEYWORD in joined:
             side = self._condition_message_side(ocr_results)
             tracker._tailwind_start_turn[side] = turn
+
+        # フィールド（2026-12-10）。同じメッセージを複数フレームで読むので、変わったときだけ記録する
+        field = next((f for kw, f in _FIELD_START_KEYWORDS.items() if kw in joined), None)
+        if field and field != tracker._field:
+            tracker._field = field
+            tracker._field_start_turn = turn
+            log.info("[フィールド] %s 開始 (T%s)", field, turn)
+            self._record_action("field", None, field)
+        elif field is None and tracker._field and _FIELD_END_RE.search(joined):
+            log.info("[フィールド] %s 終了 (T%s)", tracker._field, turn)
+            self._record_action("field_end", None, tracker._field)
+            tracker._field = None
+            tracker._field_start_turn = None
 
     def _compute_speed_stage_hint(self) -> str | None:
         """技ログの直近エントリ（最大8件・`_MAX_MOVE_LOG`）から素早さランク低下技の
@@ -6206,7 +6585,7 @@ class Pipeline:
         """
         fresh_ctx = self._battle_tracker.to_context()
         for key in ("turn", "weather", "weather_turns_left", "weather_is_ability",
-                    "screens", "trick_room_turns_left", "tailwind"):
+                    "screens", "trick_room_turns_left", "tailwind", "field"):
             if key in fresh_ctx:
                 battle_context[key] = fresh_ctx[key]
             else:
@@ -7072,7 +7451,33 @@ def main() -> None:
                              "--render-out 省略時は renders/_record_only/<動画名> に作業用の"
                              "素材が出る（⚠️既存の実況素材フォルダを指定すると中身が消えるので注意）")
 
+    parser.add_argument("--from-scan", metavar="DIR",
+                        help="保存済みのスキャン結果（DIR/scan_cache.json）から実況生成だけを行う"
+                             "（2026-12-10）。動画は読まない。--record-only や通常のパス1の出力"
+                             "フォルダを指定し、--render-out には別の出力先を指定する。"
+                             "戦況DBは書き換えない")
+
     args = parser.parse_args()
+
+    if args.from_scan:
+        if args.record_only:
+            parser.error("--from-scan と --record-only は同時に使えません")
+        if not args.render_out:
+            parser.error("--from-scan には --render-out（実況素材の出力先）が必要です")
+        scan_dir = Path(args.from_scan)
+        if not (scan_dir / Pipeline.SCAN_CACHE_NAME).exists():
+            parser.error(f"{scan_dir / Pipeline.SCAN_CACHE_NAME} がありません"
+                         "（--record-only か通常のパス1でスキャンし直してください）")
+        if scan_dir.resolve() == Path(args.render_out).resolve():
+            # 出力先は起動時に前回の素材を消すので、スキャン結果まで消えてしまう
+            parser.error("--render-out には --from-scan と別のフォルダを指定してください")
+        try:
+            scan_info = json.loads((scan_dir / "render_info.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            scan_info = {}
+        args.input = scan_info.get("video") or args.input or str(scan_dir / "video.mp4")
+        if scan_info.get("sample_fps"):
+            args.video_fps = scan_info["sample_fps"]
 
     if args.record_only:
         if not args.input:
@@ -7103,8 +7508,12 @@ def main() -> None:
         tts_engine=args.tts,
         sbv2_url=args.sbv2_url,
         record_only=args.record_only,
+        from_scan=bool(args.from_scan),
     )
-    pipeline.run()
+    if args.from_scan:
+        pipeline.run_from_scan(args.from_scan)
+    else:
+        pipeline.run()
 
 
 if __name__ == "__main__":

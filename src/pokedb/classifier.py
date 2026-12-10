@@ -506,3 +506,11 @@ class PokeClassifier:
     def is_ability(self, text: str) -> bool:
         r = self.classify(text)
         return r.category == CATEGORY_ABILITY
+
+    def can_have_ability(self, pokemon_name_ja: str, ability_name_ja: str) -> bool:
+        """そのポケモン（種族）がその特性を持てるか（夢特性を含む・2026-12-10）。
+        特性の発動表示から使い手を絞り込むのに使う。種族が見つからなければ False。"""
+        row = self._pokemon_rows.get(pokemon_name_ja)
+        if not row:
+            return False
+        return ability_name_ja in (row["ability1"], row["ability2"], row["ability_hidden"])

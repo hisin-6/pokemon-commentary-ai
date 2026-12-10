@@ -1,0 +1,153 @@
+"""scripts/launcher_core.py（試合ランチャーの画面以外の処理・2026-12-10）の単体テスト。"""
+
+import json
+import sys
+from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import launcher_core as core  # noqa: E402
+from src.analytics.situation_warehouse import record_match  # noqa: E402
+
+
+def _touch(path: Path, text: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_settings_round_trip_and_defaults(tmp_path):
+    path = tmp_path / "settings.json"
+    assert core.load_settings(path) == core.DEFAULT_SETTINGS  # ファイルが無ければ既定値
+    settings = dict(core.DEFAULT_SETTINGS, ec2_url="http://1.2.3.4:5000", tts="gsv")
+    core.save_settings(dict(settings, unknown="x"), path)
+    assert core.load_settings(path) == settings
+    _touch(path, "壊れたJSON")
+    assert core.load_settings(path) == core.DEFAULT_SETTINGS
+
+
+def test_list_videos_newest_first(tmp_path):
+    for name in ("2026-12-09 16-24-34.mp4", "2026-12-10 21-00-00.mp4", "memo.txt"):
+        _touch(tmp_path / name)
+    assert [p.name for p in core.list_videos(tmp_path)] == [
+        "2026-12-10 21-00-00.mp4", "2026-12-09 16-24-34.mp4"]
+    assert core.list_videos(tmp_path / "無い") == []
+
+
+def test_collect_status(tmp_path):
+    db = tmp_path / "s.sqlite"
+    record_match({"match_id": "A", "outcome": "勝ち", "build_name": "Big6", "regulation": "M-D",
+                  "rating_before": 1664.194, "rating_after": 1679.874, "rating_delta": 15.68},
+                 [], db_path=db)
+    record_match({"match_id": "B", "outcome": "負け"}, [], db_path=db)
+    root = tmp_path / "proj"
+    # A: 記録済み＋スキャン結果あり＋選出入力済み＋パス1済み
+    _touch(root / "renders/_record_only/A/scan_cache.json", "{}")
+    _touch(root / "renders/_record_only/A/team_preview.json", json.dumps({"own_team": []}))
+    _touch(root / "renders/A/manifest.jsonl", "{}\n{}\n")
+    _touch(root / "renders/A/fillers.jsonl", "")
+    # B: 記録はあるがスキャン結果が無い（古い記録）
+
+    statuses = core.collect_status([Path("v/A.mp4"), Path("v/B.mp4"), Path("v/C.mp4")],
+                                   core.load_db_matches(db), root=root)
+    a, b, c = statuses
+    assert (a.record_label, a.outcome, a.build_label, a.rating_label, a.preview_label, a.render_label) == (
+        "済", "勝ち", "Big6 / M-D", "1664.194→1679.874（+15.680）", "入力済", "フィラー済")
+    assert a.render_steps == ["パス1済（2件）", "フィラー済"]
+    assert (b.record_label, b.outcome, b.build_label, b.rating_label, b.preview_label, b.render_label) == (
+        "済（要再スキャン）", "負け", "－", "－", "未入力", "－")
+    assert (c.record_label, c.outcome) == ("未", None)
+
+
+def test_commands():
+    settings = dict(core.DEFAULT_SETTINGS, ec2_url="http://1.2.3.4:5000")
+    rec = core.record_only_cmd("py", Path("D:/録画/A.mp4"), settings)
+    assert rec[:4] == ["py", "src/pipeline.py", "--input", str(Path("D:/録画/A.mp4"))]
+    assert "--record-only" in rec
+    scan = core.from_scan_cmd("py", "A", settings)
+    assert scan[scan.index("--from-scan") + 1] == str(Path("renders/_record_only/A"))
+    assert scan[scan.index("--render-out") + 1] == str(Path("renders/A"))
+    assert scan[scan.index("--ec2-url") + 1] == "http://1.2.3.4:5000"
+    assert "--ec2-url" not in core.from_scan_cmd("py", "A", core.DEFAULT_SETTINGS)
+
+
+def test_team_preview_cmd_prefers_existing_folder(tmp_path):
+    new = core.MatchStatus(stem="A", video=Path("A.mp4"))
+    assert core.team_preview_cmd("py", new)[-1] == str(Path("renders/_record_only/A"))
+    done = core.MatchStatus(stem="A", video=Path("A.mp4"),
+                            preview_dir=core.PROJECT_ROOT / "renders" / "A")
+    assert core.team_preview_cmd("py", done)[-1] == str(Path("renders/A"))
+
+
+def test_summary_log_filter():
+    assert core.is_summary_line("12:00:00 [INFO] [DB記録のみ] 完了: match_id=A")
+    assert core.is_summary_line("12:00:00 [WARNING] 何か")
+    assert not core.is_summary_line("12:00:00 [INFO] [OCR] ゴリランダーの / ねこだまし!")
+
+
+def test_old_render_folder_with_underscore(tmp_path):
+    _touch(tmp_path / "renders/2026-09-06_21-31-02/2026-09-06_21-31-02_commentary_biim.mp4")
+    _touch(tmp_path / "renders/2026-09-06_21-31-02/team_preview.json", json.dumps({"own_team": []}))
+    (s,) = core.collect_status([Path("v/2026-09-06 21-31-02.mp4")], {}, root=tmp_path)
+    assert (s.render_label, s.preview_label) == ("合成済", "入力済")
+
+
+def test_rating_label_without_before():
+    s = core.MatchStatus(stem="A", video=Path("A.mp4"), rating_after=1680.801)
+    assert s.rating_label == "?→1680.801"
+
+
+def test_build_info_from_file_before_db(tmp_path):
+    """DB記録より前にランチャーで入れた構築名も一覧に出る（ファイルから読む）。"""
+    _touch(tmp_path / "renders/_record_only/A/match_info.json", json.dumps({"build_name": "Big6"}))
+    (s,) = core.collect_status([Path("v/A.mp4")], {}, root=tmp_path)
+    assert s.build_label == "Big6"
+
+
+def test_apply_build_info(tmp_path):
+    import sqlite3
+    db = tmp_path / "data" / "battle_situations.sqlite"
+    record_match({"match_id": "A", "player_team": "リザードン", "opponent_team": "エルフーン"}, [], db_path=db)
+    _touch(tmp_path / "data/own_team_presets.json",
+           json.dumps({"presets": {"Big6": ["リザードン", "ガブリアス"]}}, ensure_ascii=False))
+    assert core.apply_build_info("A", "Big6", "M-D", root=tmp_path, db_path=db)
+    assert not core.apply_build_info("B", "Big6", "M-D", root=tmp_path, db_path=db)  # DBに無い試合
+    assert json.loads((tmp_path / "renders/_record_only/B/match_info.json").read_text(encoding="utf-8")) == {
+        "build_name": "Big6", "regulation": "M-D"}
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT build_name, regulation, player_preview FROM matches").fetchone()
+    conn.close()
+    assert row == ("Big6", "M-D", "リザードン / ガブリアス")
+    assert core.load_build_names(tmp_path) == ["Big6"]
+
+
+def test_match_detail(tmp_path):
+    db = tmp_path / "s.sqlite"
+    record_match(
+        {"match_id": "A", "outcome": "勝ち", "surrendered": 1, "turns": 4, "player_team": "オオニューラ",
+         "opponent_team": "セグレイブ", "rating_before": 1664.194, "rating_after": 1679.874},
+        [{"seq": 1, "event_time": 115.0, "turn": 0, "side": "自分", "pokemon": "オオニューラ",
+          "kind": "switch_in", "detail": "先発"},
+         {"seq": 2, "event_time": 301.5, "turn": 4, "side": "自分", "pokemon": "オオニューラ",
+          "kind": "move", "detail": "インファイト", "effectiveness": "バツグン"},
+         {"seq": 3, "event_time": 305.0, "turn": 4, "side": None, "pokemon": None, "kind": "critical"}],
+        db_path=db,
+        effects=[{"action_seq": 2, "side": "相手", "pokemon": "セグレイブ", "result": "faint",
+                  "hp_before": 60.0, "hp_after": 0.0}])
+    detail = core.load_match_detail("A", db)
+    assert [(r["turn"], r["time"], r["text"]) for r in detail["rows"]] == [
+        ("0", "1分55秒", "繰り出し（先発）"),
+        ("4", "5分01秒", "インファイト（バツグン） → 相手セグレイブ 気絶 60%→0%"),
+        ("4", "5分05秒", "急所")]
+    assert core.match_summary_lines(detail["match"])[0] == (
+        "勝敗: 勝ち（降参）　ターン数: 4　構築: －　レート: 1664.194→1679.874（+15.680）")
+    assert core.load_match_detail("無い", db) is None
+    assert core.load_match_detail("A", tmp_path / "無い.sqlite") is None
+
+
+def test_describe_tentative_and_status():
+    assert core.describe_action({"kind": "move", "detail": "でんじほう", "tentative": 1},
+                                [{"side": "相手", "pokemon": "オオニューラ", "result": "status",
+                                  "detail": "まひ"}]) == "でんじほう ※推定 → 相手オオニューラ 状態異常（まひ）"
+    assert core.describe_action({"kind": "item", "detail": "きあいのタスキ"}) == "持ち物: きあいのタスキ"

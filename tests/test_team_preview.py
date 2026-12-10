@@ -110,3 +110,46 @@ class TestOwnTeamPresets:
         path = tmp_path / "own_team_presets.json"
         path.write_text("not json{{{", encoding="utf-8")
         assert load_own_team_presets(path=path) == {}
+
+
+
+class TestPreviewForDb:
+    """選出前の6匹の戦況DBへの反映（2026-12-10）。"""
+
+    def test_db_info_fills_own_team_from_build_preset(self, tmp_path):
+        from src.pokedb.team_preview import match_info_for_db
+        presets = tmp_path / "presets.json"
+        save_own_team_preset("Big6", ["リザードン", "ガブリアス"], path=presets)
+        preview = {"own_team": [], "opponent_team": ["エルフーン", "キラフロル"]}
+        assert match_info_for_db(preview, "Big6", presets_path=presets) == {
+            "player_preview": "リザードン / ガブリアス", "opponent_preview": "エルフーン / キラフロル"}
+        # 自分の6匹を入力してあればそちらを使う
+        assert match_info_for_db({"own_team": ["イダイトウ"], "opponent_team": []}, "Big6",
+                                 presets_path=presets) == {"player_preview": "イダイトウ"}
+        assert match_info_for_db(None) == {}
+
+    def test_apply_to_db_after_scan(self, tmp_path):
+        """スキャンした後に入力しても、戦況DBの試合に反映できる。"""
+        import sqlite3
+        from src.analytics.situation_warehouse import record_match
+        from src.pokedb.team_preview import apply_team_preview_to_db
+        db = tmp_path / "s.sqlite"
+        record_match({"match_id": "2026-12-09 16-40-36", "player_team": "ガブリアス",
+                      "opponent_team": "エルフーン", "mirror": 0}, [], db_path=db)
+        scan = tmp_path / "scan"
+        scan.mkdir()
+        (scan / "render_info.json").write_text(
+            json.dumps({"video": "D:\\ゲーム録画\\2026-12-09 16-40-36.mp4"}), encoding="utf-8")
+        save_team_preview(scan, ["ガブリアス"], ["ガブリアス", "エルフーン"])
+
+        assert apply_team_preview_to_db(scan, db_path=db) == "2026-12-09 16-40-36"
+        conn = sqlite3.connect(db)
+        row = conn.execute("SELECT player_preview, opponent_preview, mirror FROM matches").fetchone()
+        conn.close()
+        # 相手の6匹にガブリアスがいるので同名ミラーの目印も付け直す
+        assert row == ("ガブリアス", "ガブリアス / エルフーン", 1)
+
+    def test_apply_to_db_unknown_match(self, tmp_path):
+        from src.pokedb.team_preview import apply_team_preview_to_db
+        save_team_preview(tmp_path / "x", ["ガブリアス"], [])
+        assert apply_team_preview_to_db(tmp_path / "x", db_path=tmp_path / "s.sqlite") is None

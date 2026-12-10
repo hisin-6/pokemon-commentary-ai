@@ -23,6 +23,10 @@
   - 「保存」ボタンで`<保存先フォルダ>/team_preview.json`に書き込む。空欄のまま保存すると
     そのポケモンは構築リストから除外される（6匹揃っていなくても保存できる・見切れて
     確認できなかった場合等を許容）
+  - 2026-12-10: `--record-only` 等でスキャン済みの試合（renders/_record_only/<動画名>）に保存すると、
+    戦況DB（matches）の選出前の6匹にもその場で反映する（スキャンし直し不要）。保存先に
+    team_preview.json が既にあれば、開いたとき・フォルダを選んだときに読み込む。
+    構築名・レギュレーションは試合ランチャー（match_launcher_gui.py）で入力する
 """
 
 from __future__ import annotations
@@ -36,7 +40,9 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.pokedb.team_preview import (  # noqa: E402
+    apply_team_preview_to_db,
     load_own_team_presets,
+    load_team_preview,
     save_own_team_preset,
     save_team_preview,
 )
@@ -98,7 +104,7 @@ class TeamPreviewApp:
         # ── 保存先フォルダ ──────────────────────────────────────────
         top = ttk.Frame(root, padding=8)
         top.pack(fill="x")
-        ttk.Label(top, text="保存先フォルダ（renders/<動画名>）:").pack(side="left")
+        ttk.Label(top, text="保存先フォルダ（renders/<動画名> か renders/_record_only/<動画名>）:").pack(side="left")
         self.render_dir_var = tk.StringVar(value=render_dir)
         ttk.Entry(top, textvariable=self.render_dir_var, width=50).pack(
             side="left", padx=4, fill="x", expand=True)
@@ -134,6 +140,9 @@ class TeamPreviewApp:
         self.status_var = tk.StringVar(value="")
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left", padx=8)
 
+        if render_dir:
+            self._load_existing()
+
     def _build_team_column(self, parent: ttk.LabelFrame) -> list[tk.StringVar]:
         vars_: list[tk.StringVar] = []
         for i in range(6):
@@ -147,6 +156,19 @@ class TeamPreviewApp:
         path = filedialog.askdirectory(title="保存先フォルダを選択（新規フォルダ名も入力可）")
         if path:
             self.render_dir_var.set(path)
+            self._load_existing()
+
+    def _load_existing(self) -> None:
+        """保存先に team_preview.json があれば入力欄に読み込む（後から直すとき用）。"""
+        render_dir = self.render_dir_var.get().strip()
+        preview = load_team_preview(render_dir) if render_dir else None
+        if not preview:
+            return
+        for vars_, team in ((self.own_vars, preview["own_team"]),
+                            (self.opponent_vars, preview["opponent_team"])):
+            for i, var in enumerate(vars_):
+                var.set(team[i] if i < len(team) else "")
+        self.status_var.set("保存済みの内容を読み込みました")
 
     def _load_preset(self) -> None:
         presets = load_own_team_presets()
@@ -175,7 +197,9 @@ class TeamPreviewApp:
         own = [v.get().strip() for v in self.own_vars]
         opponent = [v.get().strip() for v in self.opponent_vars]
         path = save_team_preview(render_dir, own, opponent)
-        self.status_var.set(f"保存しました: {path}")
+        match_id = apply_team_preview_to_db(render_dir)
+        db_note = f"（戦況DBにも反映: {match_id}）" if match_id else ""
+        self.status_var.set(f"保存しました: {path}{db_note}")
 
 
 def main() -> int:

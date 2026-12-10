@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS situations (
     type_hint         TEXT,
     hp_player         TEXT,
     hp_opponent       TEXT,
-    outcome           TEXT
+    outcome           TEXT,
+    field             TEXT      -- グラスフィールド等（2026-12-10追加）
 );
 CREATE INDEX IF NOT EXISTS idx_situations_match_id ON situations(match_id);
 
@@ -50,10 +51,23 @@ CREATE TABLE IF NOT EXISTS matches (
     opponent_team     TEXT,     -- 相手の場に出たポケモン（認識できた分）
     player_preview    TEXT,     -- 選出前の自分の6匹（team_preview.jsonがあれば）
     opponent_preview  TEXT,     -- 選出前の相手の6匹（同上）
-    mirror            INTEGER   -- 同じ種族が両陣営にいたら1（陣営の取り違えが起きやすい）
+    mirror            INTEGER,  -- 同じ種族が両陣営にいたら1（陣営の取り違えが起きやすい）
+    -- 以下は2026-12-10追加。構築名・レギュレーションはランチャーで手入力（match_info.json）、
+    -- レートは録画の最後の結果画面から読み取る（rating_reader）
+    build_name        TEXT,     -- 自分の構築名（own_team_presets.json の名前）
+    regulation        TEXT,     -- レギュレーション（M-D等）
+    rating_before     REAL,     -- 試合前のレート（1662.513 等）
+    rating_after      REAL,     -- 試合後のレート
+    rating_delta      REAL      -- 増減
 );
 
 -- 行動1件1行（2026-12-09追加）。kind: move/switch_in/faint/mega_evolution
+-- （2026-12-10追加: protect=まもる成功 / flinch=ひるんで動けなかった /
+--   critical=急所に当たった（side/pokemon は当たった側）/
+--   immobilized=まひ・こおり・ねむり・こんらんで動けなかった（detail に理由）/
+--   ability・item=特性・持ち物の発動（detail に名前。使い手が決められなければ pokemon は NULL）/
+--   field・field_end=フィールドの開始・終了（pokemon にフィールド名）。
+--   switch_in の detail: 先発/ひんし後/交代）
 CREATE TABLE IF NOT EXISTS actions (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     match_id          TEXT NOT NULL,
@@ -68,15 +82,55 @@ CREATE TABLE IF NOT EXISTS actions (
     tentative         INTEGER   -- 使い手が推定のままなら1
 );
 CREATE INDEX IF NOT EXISTS idx_actions_match_id ON actions(match_id);
+
+-- 技の結果（2026-12-10追加）。1行=1匹への結果で、actions の技の行に action_seq で紐づく。
+-- 技が出てから次の技・交代までの間に戦況パネルで観測した変化（実況の「技の対象ヒント」と
+-- 同じ観測）。result: damage/faint/status/protect/miss/critical
+--   damage/faint: hp_before→hp_after（%・faint は hp_after=0）
+--   status: detail に状態異常の名前
+--   protect: side/pokemon は守った側
+--   miss: 外れたことだけ分かる（side/pokemon は NULL）
+--   critical: 急所に当たった（side/pokemon は当たった側・名前が読めなければ NULL）
+-- 自分の反動・やけど等のダメージが同じ区間に入ることもある（side で区別できる）
+CREATE TABLE IF NOT EXISTS move_effects (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id          TEXT NOT NULL,
+    action_seq        INTEGER,  -- actions.seq（同じ match_id 内）
+    side              TEXT,     -- 結果を受けた側（自分/相手/NULL）
+    pokemon           TEXT,
+    result            TEXT,
+    hp_before         REAL,
+    hp_after          REAL,
+    detail            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_move_effects_match_id ON move_effects(match_id);
 """
 
 _MATCH_COLUMNS = [
     "match_id", "recorded_at", "game_mode", "outcome", "surrendered", "turns",
     "player_team", "opponent_team", "player_preview", "opponent_preview", "mirror",
+    "build_name", "regulation", "rating_before", "rating_after", "rating_delta",
+]
+# スキャンし直さずに後から書き換えられる matches の列（update_match_info）
+MATCH_INFO_COLUMNS = ["player_preview", "opponent_preview", "build_name", "regulation",
+                      "rating_before", "rating_after", "rating_delta"]
+
+# 既存のDBに後から足した列（2026-12-10）。CREATE TABLE IF NOT EXISTS は既存の表に
+# 列を足さないので、_connect で無ければ ALTER TABLE で足す（既存の行は NULL のまま）
+_ADDED_COLUMNS = [
+    ("situations", "field", "TEXT"),
+    ("matches", "build_name", "TEXT"),
+    ("matches", "regulation", "TEXT"),
+    ("matches", "rating_before", "REAL"),
+    ("matches", "rating_after", "REAL"),
+    ("matches", "rating_delta", "REAL"),
 ]
 _ACTION_COLUMNS = [
     "seq", "event_time", "turn", "side", "pokemon", "kind", "detail",
     "effectiveness", "tentative",
+]
+_EFFECT_COLUMNS = [
+    "action_seq", "side", "pokemon", "result", "hp_before", "hp_after", "detail",
 ]
 
 
@@ -84,6 +138,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.executescript(_SCHEMA)
+    for table, column, col_type in _ADDED_COLUMNS:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+    conn.commit()
     return conn
 
 
@@ -102,7 +161,7 @@ def record_situation(snapshot: dict, db_path: Path = DEFAULT_DB_PATH) -> None:
         "match_id", "event_time", "turn", "event_type", "player_pokemon",
         "opponent_pokemon", "weather", "screens_player", "screens_opponent",
         "trick_room", "tailwind_player", "tailwind_opponent", "type_hint",
-        "hp_player", "hp_opponent", "outcome",
+        "hp_player", "hp_opponent", "outcome", "field",
     ]
     values = [snapshot.get(c) for c in columns]
 
@@ -135,6 +194,7 @@ def clear_match(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> int:
     解消。既存DBの過去分の重複は別途手動クリーンアップが必要）。
 
     2026-12-09: matches / actions テーブルの同じ試合の行もまとめて削除する。
+    2026-12-10: move_effects も同様。
 
     Returns: 削除した situations の行数。
     """
@@ -144,6 +204,7 @@ def clear_match(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> int:
         deleted = cur.rowcount
         conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
         conn.execute("DELETE FROM actions WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM move_effects WHERE match_id = ?", (match_id,))
         conn.commit()
         return deleted
     finally:
@@ -190,12 +251,13 @@ def count_match_situations(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> in
 
 
 def record_match(match: dict, actions: list[dict],
-                 db_path: Path = DEFAULT_DB_PATH) -> None:
+                 db_path: Path = DEFAULT_DB_PATH,
+                 effects: list[dict] | None = None) -> None:
     """1試合分の試合サマリー（matches）と行動ログ（actions）を書き込む（2026-12-09）。
 
     同じ match_id の既存行は置き換える（再実行で重複しない）。
-    match は _MATCH_COLUMNS、actions の各要素は _ACTION_COLUMNS のキーを使う
-    （無いキーは NULL）。
+    match は _MATCH_COLUMNS、actions の各要素は _ACTION_COLUMNS、effects（技の結果・
+    2026-12-10）の各要素は _EFFECT_COLUMNS のキーを使う（無いキーは NULL）。
     """
     match_id = match.get("match_id")
     if not match_id:
@@ -204,6 +266,7 @@ def record_match(match: dict, actions: list[dict],
     try:
         conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
         conn.execute("DELETE FROM actions WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM move_effects WHERE match_id = ?", (match_id,))
         conn.execute(
             f"INSERT INTO matches ({', '.join(_MATCH_COLUMNS)}) "
             f"VALUES ({', '.join('?' for _ in _MATCH_COLUMNS)})",
@@ -214,6 +277,43 @@ def record_match(match: dict, actions: list[dict],
             f"INSERT INTO actions ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
             [[match_id] + [a.get(c) for c in _ACTION_COLUMNS] for a in actions],
         )
+        cols = ["match_id"] + _EFFECT_COLUMNS
+        conn.executemany(
+            f"INSERT INTO move_effects ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            [[match_id] + [e.get(c) for c in _EFFECT_COLUMNS] for e in (effects or [])],
+        )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def update_match_info(match_id: str, info: dict, db_path: Path = DEFAULT_DB_PATH) -> bool:
+    """後から分かる情報（構築名・レギュレーション・レート・選出前の6匹）を matches に反映する
+    （2026-12-10）。スキャンし直さずに後から入力できるようにするため。
+    info は MATCH_INFO_COLUMNS のキーを使う（無いキーは変更しない）。
+    Returns: 該当する試合があれば True。
+    """
+    updates = {k: info[k] for k in MATCH_INFO_COLUMNS if k in info}
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT player_team, opponent_team, player_preview, opponent_preview "
+            "FROM matches WHERE match_id = ?", (match_id,)).fetchone()
+        if row is None:
+            return False
+        if "player_preview" in updates or "opponent_preview" in updates:
+            # 同名ミラーの目印は選出前の6匹も見て決めているので付け直す
+            def _names(*cols):
+                return {n for c in cols if c for n in c.split(" / ")}
+            player_preview = updates.get("player_preview", row[2])
+            opponent_preview = updates.get("opponent_preview", row[3])
+            updates["mirror"] = 1 if (_names(row[0], player_preview)
+                                      & _names(row[1], opponent_preview)) else 0
+        if updates:
+            conn.execute(
+                f"UPDATE matches SET {', '.join(f'{k} = ?' for k in updates)} WHERE match_id = ?",
+                [*updates.values(), match_id])
+            conn.commit()
+        return True
     finally:
         conn.close()

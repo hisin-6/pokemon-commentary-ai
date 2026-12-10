@@ -9,6 +9,7 @@
     <out_dir>/
     ├── render_info.json   # 元動画パス等のメタ情報
     ├── manifest.jsonl     # 1行=1実況 {seq, event_time, event_type, commentary, wav, duration}
+    ├── scan_cache.json    # スキャン結果（Pipeline._save_scan_cache・--from-scan 用・2026-12-10）
     └── wav/
 
 合成をパス1から分けるエンジン（GPT-SoVITS・ADR-011）では、パス1は WAV を書かず、
@@ -58,7 +59,8 @@ class RenderSink:
         """前回実行の素材を削除する（fillers.jsonl も旧manifest由来のため無効化）。"""
         removed = 0
         for path in [self._manifest_path, self._timeline_path,
-                     self._states_path, self._dir / "fillers.jsonl"]:
+                     self._states_path, self._dir / "fillers.jsonl",
+                     self._dir / "scan_cache.json"]:
             if path.exists():
                 path.unlink()
                 removed += 1

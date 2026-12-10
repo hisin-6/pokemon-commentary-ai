@@ -20,6 +20,13 @@ venv\Scripts\python.exe scripts\team_preview_gui.py --render-dir renders\<動画
 
 やらなくても①以降は通常通り進められる（完全に任意ステップ）。
 
+`--record-only` でスキャン済みの試合は `--render-dir renders\_record_only\<動画名>` で保存すると
+戦況DBにすぐ反映され、`--from-scan` でも使われる（この場合はスキャンの後に入力してOK）。
+
+**ボタンでやりたいとき**は試合ランチャーを使う（2026-12-10〜）:
+`venv\Scripts\python.exe scripts\match_launcher_gui.py`
+（DB記録・構築とレギュレーション・レート読み取り・選出入力・動画化のパス1をボタンで実行できる）
+
 ## ① パス1: 解析＋実況素材（Windows PowerShell・約20分）
 
 **先に別のPowerShellでSBV2サーバーを起動して、そのままにしておく**（2026-11-30〜・既定の声＝くれぴ）。
@@ -46,6 +53,19 @@ venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<録画フ�
 デバッグ用オプション（2026-08-21新設・当面は付けたままでOK）。Phi-3ローカルフォールバック分
 のみカバーし、実況の主経路であるBedrock（EC2側）のプロンプトはこのフラグでは出ない。
 EC2側で見たい場合はサーバー起動環境の環境変数 `DEBUG_PROMPTS=1` を別途設定すること。
+
+### スキャン済みの試合から作るとき（`--from-scan`・2026-12-10〜・スキャンの約20分を省ける）
+
+`--record-only`（戦況DBへの記録だけ）で回した試合は `renders/_record_only/<動画名>/scan_cache.json`
+が残っている。上のコマンドの代わりに、これを使って実況生成だけを行える（音声合成エンジンの起動は同じく必要）。
+
+```powershell
+venv\Scripts\python.exe src/pipeline.py --from-scan renders/_record_only/<動画名> --render-out renders/<動画名> --ec2-url http://<EC2のIP>:5000 --game-mode champions --debug-prompts
+```
+
+- `--render-out` は `--from-scan` と別のフォルダにする（同じだとエラーで止まる）
+- ①'（team_preview.json）はこのコマンドの前なら、スキャンの後にやってもOK
+- 解析側（OCR・技ログなど）のコードを直したあとは、スキャンからやり直す
 
 ## ①.2 パス1.2: 音声合成（`--tts gsv` のときだけ・Windows・約5分）
 

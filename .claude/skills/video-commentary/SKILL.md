@@ -56,7 +56,8 @@
 - パス0（選出前チームプレビュー）も任意ステップだが、**他の任意ステップと違い
   パス1より必ず先に実行する必要がある**（`team_preview.json`はパス1起動直後の
   `Pipeline.__init__`で1回だけ読み込まれる。パス1実行後に置いても・パス1実行中に
-  置いても反映されない）
+  置いても反映されない）。例外: `--from-scan`（スキャン済みの試合から実況生成だけ・2026-12-10）
+  のときは、`--from-scan` の実行前に置けばスキャンの後でも反映される
 - パス1.7（重複確認）はパス1.6までの素材が出揃った後・ネタバレ検査より前に行うのが効率的
   （文言を直したらそのままネタバレ検査に持ち込める。fillers.jsonlの`commentary`だけを
   テキストエディタで直接書き換えないこと＝WAVとズレる。必ず`resynthesize_fillers.py`経由で
@@ -135,9 +136,37 @@ venv\Scripts\python.exe scripts\team_preview_gui.py --render-dir renders\<動画
   「選出予想→battle_startで回収」も自動生成するようになる（2026-08-24新設。
   下記パス1.6を参照）
 - ⚠️ WSLには`tkinter`が入っていないため起動確認はWindows側でのみ可能（`pose_tuner_gui.py`と同じ制約）
+- 2026-12-10〜: `--record-only` でスキャン済みの試合は `--render-dir renders\_record_only\<動画名>`
+  を指定して保存すると、戦況DB（matches）の選出前の6匹にその場で反映される（スキャンし直し不要）。
+  そのフォルダの team_preview.json は `--from-scan` でも自動で使われる。試合ランチャー
+  （`scripts/match_launcher_gui.py`）の「選出入力」ボタンからも開ける
+- 構築名・レギュレーションは試合ランチャーで入力する（`match_info.json`）。レートは録画の最後の
+  結果画面から自動で読み取る（下記「試合ランチャー」参照）
 - パス1の「同じ--render-outへの再実行で前回素材をクリア」対象に`team_preview.json`は
   **含まれない**ため、パス1を何度再実行してもteam_preview.jsonは消えない
   （試行錯誤しながらパス1をやり直しても入力し直す必要はない）
+
+### 試合ランチャー（2026-12-10〜・コマンドの代わりにボタンで実行）
+
+```
+venv\Scripts\python.exe scripts\match_launcher_gui.py
+```
+
+- 録画フォルダの試合一覧（勝敗・DB記録・構築・レート・選出・動画化の進み具合）から、
+  DB記録（`--record-only`）・構築とレギュレーションの入力・レート読み取り・選出入力（パス0）・
+  動画化（`--from-scan` のパス1）をボタンで実行する。複数の試合をまとめて予約できる
+- レート: 録画の最後の結果画面（試合前→増減→試合後）を `src/analytics/rating_reader.py` が読む。
+  DB記録の最後に自動で読み、スキャン済みの試合は「レート読み取り」（`scripts/read_ratings.py`・
+  1本1分ほど・GPUを使わない）で後から入れられる。試合前の表示が0.1秒ほどしか出ない試合も
+  あるので、パネルが出る直前は1フレームずつ読んでいる
+- 構築名は選出入力のプリセット名（`data/own_team_presets.json`）。選出前の自分の6匹が未入力なら
+  プリセットの6匹で補う。`renders/_record_only/<動画名>/match_info.json` に保存し、DB記録のたびに読む
+- 設定（動画フォルダ・EC2のURL・音声合成エンジン・前回のレギュレーション）は
+  `%USERPROFILE%\.aituber_match_launcher.json`（リポジトリの外）
+- 「試合の中身」（または一覧の行をダブルクリック）で、戦況DBに記録した試合のまとめ・ターンごとの
+  行動・技の結果（例: 「インファイト（バツグン） → 相手セグレイブ 気絶 60%→0%」）を見られる。
+  陣営での絞り込み・「技と気絶だけ」の表示切り替えあり
+- ⚠️ 2段目（パス1.5以降）はまだ。動画化はパス1まで
 
 ### 音声合成エンジン（2026-11-30〜・ADR-010）
 
@@ -214,8 +243,37 @@ venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<動画>.mp4
 成功確認: ログ末尾に `[レンダ] 素材出力完了: N 件`（0件なら失敗＝音声合成エンジンかBedrockの設定を確認）。
 `renders/<動画名>/` に manifest.jsonl・timeline.jsonl・states.jsonl・wav/ ができる。
 
-⚠️ **同じ--render-outへの再実行は前回素材（manifest/wav/timeline/states/fillers）を
+⚠️ **同じ--render-outへの再実行は前回素材（manifest/wav/timeline/states/fillers/scan_cache）を
 自動クリアして作り直す**（RenderSinkの仕様・追記による新旧混在事故の再発防止）。
+
+### パス1（スキャン済みの試合から・`--from-scan`・2026-12-10新設）
+
+`--record-only`（戦況DBへの記録だけ）や通常のパス1は、出力フォルダに `scan_cache.json`
+（スキャン結果）を残す。動画にしたい試合だけ、これを使ってスキャン（約20分）を飛ばして
+実況生成から始められる。
+
+```
+# 解析用にまとめて回しておく（Bedrock・音声合成なし）
+venv\Scripts\python.exe src/pipeline.py --input "D:\ゲーム録画\<動画>.mp4" ^
+  --end-model runs/detect/train_end_screen2/weights/best.pt --conf 0.3 --game-mode champions --record-only
+#   → renders/_record_only/<動画名>/ に scan_cache.json ができる
+
+# 動画にしたい試合だけ（音声合成エンジンの起動・--ec2-url はいつものパス1と同じく必要）
+venv\Scripts\python.exe src/pipeline.py --from-scan renders/_record_only/<動画名> ^
+  --render-out renders/<動画名> --ec2-url http://<EC2のIP>:5000 --game-mode champions --persona neutral --debug-prompts
+```
+
+- 動画は読まない（EasyOCR/YOLOも載せない）。元動画のパスとサンプリング間隔はスキャン側の
+  `render_info.json` から引き継ぐ。timeline.jsonl・states.jsonl はスキャン側からコピーされる
+- `--render-out` は `--from-scan` と**別のフォルダ**にする（同じだと起動時のクリアでスキャン結果が
+  消えるのでエラーで止める）
+- 戦況DBは書き換えない（スキャンした時点で記録済み）
+- **パス0（team_preview.json）は `--from-scan` の前ならいつでもよい**（スキャンの後でも反映される。
+  `renders/<動画名>/team_preview.json` に置く）
+- ⚠️ スキャン結果は**スキャンした時点のコード**の解析結果。OCR・技ログ・ターン検出など解析側を
+  直したときは、スキャンからやり直す（`--record-only` か通常のパス1）
+- 途中で止めたスキャンは `scan_cache.json` を残さない（不完全な結果で動画を作らない）
+- 成功確認は通常のパス1と同じ（`[レンダ] 素材出力完了: N 件`）。以降のパス1.2/1.5/1.6/2も同じ
 
 ### パス1.5（Windows・パス1と同じ音声合成エンジンを起動しておく）
 
