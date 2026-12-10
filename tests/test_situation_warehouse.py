@@ -123,3 +123,28 @@ def test_count_match_situations_counts_only_that_match(tmp_path):
     record_situation({"match_id": "b"}, db_path=db)
     assert count_match_situations("a", db_path=db) == 2
     assert count_match_situations("b", db_path=db) == 1
+
+
+def test_clear_match_also_clears_team_sets(tmp_path):
+    from src.analytics.situation_warehouse import load_team_sets, replace_team_sets
+    db = tmp_path / "s.sqlite"
+    replace_team_sets("A", "自分", [{"pokemon": "リザードン", "item": "リザードナイトＸ"}], db_path=db)
+    replace_team_sets("B", "自分", [{"pokemon": "ゲンガー", "moves": ["シャドーボール"]}], db_path=db)
+    assert [t["pokemon"] for t in load_team_sets("A", db_path=db)] == ["リザードン"]
+    clear_match("A", db_path=db)
+    assert load_team_sets("A", db_path=db) == []
+    assert load_team_sets("B", db_path=db)[0]["move1"] == "シャドーボール"
+
+
+def test_team_sets_form_column_added_to_existing_db(tmp_path):
+    """今夜先に作った form 列なしの match_team_sets にも、開いたときに列を足す。"""
+    from src.analytics.situation_warehouse import load_team_sets, replace_team_sets
+    db = tmp_path / "s.sqlite"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE match_team_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, match_id TEXT NOT NULL, "
+                 "side TEXT, pokemon TEXT, item TEXT, ability TEXT, mega_ability TEXT, "
+                 "move1 TEXT, move2 TEXT, move3 TEXT, move4 TEXT)")
+    conn.commit()
+    conn.close()
+    replace_team_sets("A", "自分", [{"pokemon": "バクフーン", "form": "ヒスイ"}], db_path=db)
+    assert load_team_sets("A", db_path=db)[0]["form"] == "ヒスイ"

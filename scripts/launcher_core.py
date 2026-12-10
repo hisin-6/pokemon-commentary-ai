@@ -222,7 +222,7 @@ def apply_build_info(stem: str, build_name: str, regulation: str,
         sys.path.insert(0, str(PROJECT_ROOT))
     from src.analytics.match_info import save_match_info
     from src.analytics.situation_warehouse import update_match_info
-    from src.pokedb.team_preview import load_team_preview, match_info_for_db
+    from src.pokedb.team_preview import apply_team_sets_to_db, load_team_preview, match_info_for_db
 
     record_dir = root / RECORD_ONLY_DIR / stem
     save_match_info(record_dir, {"build_name": build_name, "regulation": regulation})
@@ -232,9 +232,15 @@ def apply_build_info(stem: str, build_name: str, regulation: str,
         if preview:
             break
     info = {"build_name": build_name.strip() or None, "regulation": regulation.strip() or None}
-    info.update(match_info_for_db(preview, build_name.strip() or None,
-                                  presets_path=root / "data" / "own_team_presets.json"))
-    return update_match_info(stem, info, db_path=db_path or (root / SITUATION_DB))
+    presets_path = root / "data" / "own_team_presets.json"
+    info.update(match_info_for_db(preview, build_name.strip() or None, presets_path=presets_path))
+    db = db_path or (root / SITUATION_DB)
+    ok = update_match_info(stem, info, db_path=db)
+    if ok:
+        # 構築の型（持ち物・特性・技）も写し、持ち物の発動の使い手を埋める（2026-12-10）
+        apply_team_sets_to_db(stem, preview, build_name.strip() or None, db_path=db,
+                              presets_path=presets_path)
+    return ok
 
 
 def load_build_names(root: Path = PROJECT_ROOT) -> list[str]:
@@ -346,12 +352,37 @@ def load_match_detail(match_id: str, db_path: Path | str = SITUATION_DB) -> dict
                 effects.setdefault(r["action_seq"], []).append(dict(r))
         except sqlite3.OperationalError:
             pass  # 古いDB（move_effects が無い）
+        try:
+            team_sets = [dict(r) for r in conn.execute(
+                "SELECT * FROM match_team_sets WHERE match_id = ? ORDER BY id", (match_id,))]
+        except sqlite3.OperationalError:
+            team_sets = []  # 古いDB（match_team_sets が無い）
     finally:
         conn.close()
     rows = [{"turn": a.get("turn") or "", "time": format_mmss(a.get("event_time")),
              "side": a.get("side") or "", "pokemon": a.get("pokemon") or "", "kind": a.get("kind"),
              "text": describe_action(a, effects.get(a.get("seq")))} for a in actions]
-    return {"match": dict(match), "rows": rows}
+    return {"match": dict(match), "rows": rows, "team_sets": team_sets}
+
+
+def team_set_lines(team_sets: list[dict]) -> list[str]:
+    """構築の型（match_team_sets）を画面の上に出す行にする（2026-12-10）。
+    例: 「自分 リザードン @リザードナイトＹ（もうか→ひでり）: ねっぷう / エアスラッシュ / …」"""
+    lines = []
+    for t in team_sets:
+        ability = t.get("ability") or ""
+        if t.get("mega_ability"):
+            ability = f"{ability or '？'}→{t['mega_ability']}"
+        moves = " / ".join(m for m in (t.get(f"move{i}") for i in range(1, 5)) if m)
+        head = f"{t.get('side') or ''} {t.get('pokemon') or ''}"
+        if t.get("form"):
+            head += f"({t['form']})"
+        if t.get("item"):
+            head += f" @{t['item']}"
+        if ability:
+            head += f"（{ability}）"
+        lines.append(f"{head}: {moves or '－'}")
+    return lines
 
 
 def match_summary_lines(match: dict) -> list[str]:

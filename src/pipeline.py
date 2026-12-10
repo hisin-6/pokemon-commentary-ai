@@ -69,9 +69,11 @@ from src.output.tts_factory import (
     is_deferred_engine,
 )
 from src.pokedb.classifier import CATEGORY_ABILITY, CATEGORY_ITEM, CATEGORY_POKEMON, PokeClassifier
-from src.pokedb.mega_forms import get_mega_types
+from src.pokedb.forms import form_info
+from src.pokedb.mega_forms import find_mega_form
 from src.pokedb.team_preview import (
-    TEAM_PREVIEW_FILENAME, format_team_preview_hint, load_team_preview, match_info_for_db)
+    TEAM_PREVIEW_FILENAME, apply_team_sets_to_db, format_team_preview_hint, load_team_preview,
+    match_info_for_db, opponent_sets_for_match, team_sets_for_match)
 from src.analytics.match_info import find_match_info
 from src.analytics.rating_reader import read_rating_from_video
 from src.pokedb.type_chart import describe_matchup
@@ -1316,6 +1318,7 @@ class FieldPokemon:
     last_seen_turn: int = 0                       # 最後に検出されたターン番号
     slot_index: int | None = None                 # 画面スロット番号: 0=左(x<960), 1=右(x>=960)
     mega_evolved: bool = False                    # メガシンカ済みか（戦況推論強化・2026-08-04）
+    mega_form: str = ""                           # メガシンカ後の姿の名前（メガリザードンX 等・決められなければ空・2026-12-10）
 
 
 class BattleStateTracker:
@@ -5008,6 +5011,8 @@ class Pipeline:
         if preview_src.exists() and not preview_dst.exists():
             shutil.copyfile(preview_src, preview_dst)
             self._team_preview_hint = self._load_team_preview_hint(render_sink)
+            self._own_sets_cache = None  # 自分の型・相手のすがたも読み直す
+            self._opponent_sets_cache = None
         self._load_scan_cache(src_dir)
         for name in ("timeline.jsonl", "states.jsonl"):
             if (src_dir / name).exists():
@@ -5325,6 +5330,13 @@ class Pipeline:
                 record_match(match, actions, db_path=self._situation_db_path, effects=effects)
                 log.info("[戦況ウェアハウス] 試合サマリーと行動ログを記録: 行動%d件・技の結果%d件%s",
                          len(actions), len(effects), "（同名ミラー戦）" if match["mirror"] else "")
+                # 自分の構築の型（持ち物・特性・技）と、持ち物の発動の使い手（2026-12-10）
+                render_sink = getattr(self, "_render_sink", None)
+                preview = load_team_preview(render_sink.out_dir) if render_sink is not None else None
+                filled = apply_team_sets_to_db(match_id, preview, match.get("build_name"),
+                                               db_path=self._situation_db_path)
+                if filled is not None:
+                    log.info("[戦況ウェアハウス] 構築の型を記録・持ち物の使い手を%d件補完", filled)
             except Exception as e:
                 log.warning(f"戦況ウェアハウス 試合サマリー記録エラー: {e}")
 
@@ -5402,16 +5414,90 @@ class Pipeline:
     # 同種のバグ。renders/18-12-45_condition_checkの実機ログで確認）。
     _MEGA_EVOLUTION_RE = re.compile(r"(.{2,12})は.{0,12}メガシンカ")
 
-    @staticmethod
-    def _effective_pokemon_types(pokemon, classifier) -> list[str] | None:
-        """メガシンカ済み（`mega_evolved=True`）かつタイプ変化の登録がある場合は
-        そちらを優先し、無ければ図鑑DBの通常タイプを返す（改善ロードマップ
-        「戦況推論強化」続き・2026-08-04）。"""
+    def _effective_pokemon_types(self, pokemon, classifier) -> list[str] | None:
+        """タイプ相性の計算に使うタイプ（改善ロードマップ「戦況推論強化」続き・2026-08-04）。
+        優先順:
+        1. メガシンカ済みならメガシンカ後のタイプ（姿はメッセージの名前で決めた mega_form、
+           無ければ自分の型に登録したメガストーン。X/Y を決められなければ次へ）
+        2. 選出入力に登録したすがた（ヒスイバクフーン＝ほのお/ゴースト 等・2026-12-10）。
+           自分は型、相手は選出入力の相手のすがた
+        3. 図鑑DBの通常タイプ（基本のすがた）"""
+        own = self._own_set_for(pokemon)
+        if own is None:
+            own = self._opponent_set_for(pokemon)
         if getattr(pokemon, "mega_evolved", False):
-            override = get_mega_types(pokemon.name)
-            if override:
-                return override
+            form = find_mega_form(pokemon.name, text=getattr(pokemon, "mega_form", "") or "",
+                                  stone=own.get("item") if own else None)
+            if form:
+                return list(form["types"])
+        if own and own.get("form"):
+            info = form_info(pokemon.name, own["form"])
+            if info and info["types"]:
+                return info["types"]
         return classifier.get_pokemon_types(pokemon.name)
+
+    def _own_team_sets(self) -> list[dict]:
+        """自分の型（選出入力の own_sets、無ければ構築名のプリセット）。最初に使うときに
+        読んで覚えておく（2026-12-10）。読めなければ空。"""
+        cached = getattr(self, "_own_sets_cache", None)
+        if cached is not None:
+            return cached
+        sets: list[dict] = []
+        render_sink = getattr(self, "_render_sink", None)
+        video_path = getattr(self, "_video_path", None)
+        if render_sink is not None:
+            try:
+                preview = load_team_preview(render_sink.out_dir)
+                match_id = Path(video_path).stem if video_path else None
+                build_name = find_match_info(match_id, render_sink.out_dir).get("build_name") if match_id else None
+                sets = team_sets_for_match(preview, build_name)
+                if sets:
+                    log.info("[自分の型] %s",
+                             " / ".join(f"{e['pokemon']}{'(' + e['form'] + ')' if e['form'] else ''}"
+                                        f"{' @' + e['item'] if e['item'] else ''}" for e in sets))
+            except Exception as e:
+                log.warning(f"自分の型の読み込みエラー: {e}")
+        self._own_sets_cache = sets
+        return sets
+
+    def _opponent_team_sets(self) -> list[dict]:
+        """相手のすがた（選出入力の opponent_sets）。最初に使うときに読んで覚えておく。"""
+        cached = getattr(self, "_opponent_sets_cache", None)
+        if cached is not None:
+            return cached
+        sets: list[dict] = []
+        render_sink = getattr(self, "_render_sink", None)
+        if render_sink is not None:
+            try:
+                sets = opponent_sets_for_match(load_team_preview(render_sink.out_dir))
+                if sets:
+                    log.info("[相手のすがた] %s", " / ".join(f"{e['pokemon']}({e['form']})" for e in sets))
+            except Exception as e:
+                log.warning(f"相手のすがたの読み込みエラー: {e}")
+        self._opponent_sets_cache = sets
+        return sets
+
+    def _opponent_set_for(self, pokemon) -> dict | None:
+        """相手の場・控えのポケモンなら、選出入力に登録したすがた（無ければ None）。
+        持ち物は分からないので form だけ使う。"""
+        tracker = getattr(self, "_battle_tracker", None)
+        if tracker is None or not any(p is pokemon for p in tracker._opponent):
+            return None
+        for e in self._opponent_team_sets():
+            if e.get("pokemon") == pokemon.name:
+                return {"pokemon": e["pokemon"], "form": e.get("form", "")}
+        return None
+
+    def _own_set_for(self, pokemon) -> dict | None:
+        """自分の場・控えのポケモンなら、そのポケモンの型（無ければ None）。
+        同名ミラーでも相手の個体に自分の型を使わないよう、自分側のリストに入っているかで見る。"""
+        tracker = getattr(self, "_battle_tracker", None)
+        if tracker is None or not any(p is pokemon for p in tracker._player):
+            return None
+        for e in self._own_team_sets():
+            if e.get("pokemon") == pokemon.name:
+                return e
+        return None
 
     def _update_mega_evolution(self, ocr_results: list[dict],
                                 frame: "np.ndarray | None" = None) -> None:
@@ -5435,6 +5521,12 @@ class Pipeline:
         slot = self._battle_tracker._find_slot(m.group(1).strip())
         if slot and not slot.mega_evolved:
             slot.mega_evolved = True
+            # X/Y/Z はメッセージの姿の名前で決める。読めなければ自分の型のメガストーン
+            # （2026-12-10。どちらでも決められなければ空のまま）
+            own = self._own_set_for(slot)
+            form = find_mega_form(slot.name, text=joined[m.start():m.end() + 12],
+                                  stone=own.get("item") if own else None)
+            slot.mega_form = form["mega"] if form else ""
             side = "player" if slot in self._battle_tracker._player else "opponent"
             log.info("[戦況] %s メガシンカ検出（%s）", slot.name, side)
             self._record_action("mega_evolution", side, slot.name)

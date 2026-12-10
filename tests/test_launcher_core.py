@@ -151,3 +151,23 @@ def test_describe_tentative_and_status():
                                 [{"side": "相手", "pokemon": "オオニューラ", "result": "status",
                                   "detail": "まひ"}]) == "でんじほう ※推定 → 相手オオニューラ 状態異常（まひ）"
     assert core.describe_action({"kind": "item", "detail": "きあいのタスキ"}) == "持ち物: きあいのタスキ"
+
+
+def test_apply_build_info_copies_team_sets(tmp_path):
+    """構築名を保存すると、その構築の型も戦況DBに写り、試合の中身に出る（2026-12-10）。"""
+    db = tmp_path / "data" / "battle_situations.sqlite"
+    record_match({"match_id": "A", "player_team": "リザードン"}, [], db_path=db)
+    _touch(tmp_path / "data/own_team_presets.json", json.dumps({
+        "presets": {"Big6": ["リザードン"]},
+        "sets": {"Big6": {"リザードン": {"item": "リザードナイトＹ", "ability": "もうか",
+                                          "moves": ["ねっぷう", "エアスラッシュ"]}}}}, ensure_ascii=False))
+    assert core.apply_build_info("A", "Big6", "M-D", root=tmp_path, db_path=db)
+    detail = core.load_match_detail("A", db)
+    assert core.team_set_lines(detail["team_sets"]) == [
+        "自分 リザードン @リザードナイトＹ（もうか→ひでり）: ねっぷう / エアスラッシュ"]
+
+
+def test_team_set_lines_with_form():
+    assert core.team_set_lines([{"side": "自分", "pokemon": "バクフーン", "form": "ヒスイ",
+                                 "item": "こだわりスカーフ", "ability": "おみとおし", "move1": "ふんか"}]) == [
+        "自分 バクフーン(ヒスイ) @こだわりスカーフ（おみとおし）: ふんか"]

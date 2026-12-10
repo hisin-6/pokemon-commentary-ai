@@ -104,6 +104,25 @@ CREATE TABLE IF NOT EXISTS move_effects (
     detail            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_move_effects_match_id ON move_effects(match_id);
+
+-- 構築の型（2026-12-10追加）。1行=1匹。自分の構築名のプリセット（own_team_presets.json の
+-- sets）か、選出入力（team_preview.json の own_sets）から写す。発動しなかった持ち物・
+-- 使わなかった技も残る。mega_ability はメガストーンから決まるメガシンカ後の特性
+CREATE TABLE IF NOT EXISTS match_team_sets (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id          TEXT NOT NULL,
+    side              TEXT,     -- 自分/相手
+    pokemon           TEXT,     -- 基本の名前（バクフーン）。行動ログの名前とそろえる
+    form              TEXT,     -- すがた（ヒスイ 等・基本のすがたなら NULL）
+    item              TEXT,
+    ability           TEXT,
+    mega_ability      TEXT,
+    move1             TEXT,
+    move2             TEXT,
+    move3             TEXT,
+    move4             TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_match_team_sets_match_id ON match_team_sets(match_id);
 """
 
 _MATCH_COLUMNS = [
@@ -124,6 +143,7 @@ _ADDED_COLUMNS = [
     ("matches", "rating_before", "REAL"),
     ("matches", "rating_after", "REAL"),
     ("matches", "rating_delta", "REAL"),
+    ("match_team_sets", "form", "TEXT"),
 ]
 _ACTION_COLUMNS = [
     "seq", "event_time", "turn", "side", "pokemon", "kind", "detail",
@@ -131,6 +151,9 @@ _ACTION_COLUMNS = [
 ]
 _EFFECT_COLUMNS = [
     "action_seq", "side", "pokemon", "result", "hp_before", "hp_after", "detail",
+]
+_TEAM_SET_COLUMNS = [
+    "side", "pokemon", "form", "item", "ability", "mega_ability", "move1", "move2", "move3", "move4",
 ]
 
 
@@ -194,7 +217,7 @@ def clear_match(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> int:
     解消。既存DBの過去分の重複は別途手動クリーンアップが必要）。
 
     2026-12-09: matches / actions テーブルの同じ試合の行もまとめて削除する。
-    2026-12-10: move_effects も同様。
+    2026-12-10: move_effects・match_team_sets も同様。
 
     Returns: 削除した situations の行数。
     """
@@ -205,6 +228,7 @@ def clear_match(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> int:
         conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
         conn.execute("DELETE FROM actions WHERE match_id = ?", (match_id,))
         conn.execute("DELETE FROM move_effects WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM match_team_sets WHERE match_id = ?", (match_id,))
         conn.commit()
         return deleted
     finally:
@@ -267,6 +291,9 @@ def record_match(match: dict, actions: list[dict],
         conn.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
         conn.execute("DELETE FROM actions WHERE match_id = ?", (match_id,))
         conn.execute("DELETE FROM move_effects WHERE match_id = ?", (match_id,))
+        # 構築の型は呼び出し側が記録のあとに apply_team_sets_to_db で写し直す（行動ログを
+        # 置き換えると持ち物の使い手の補完も消えるため、まとめてやり直す）
+        conn.execute("DELETE FROM match_team_sets WHERE match_id = ?", (match_id,))
         conn.execute(
             f"INSERT INTO matches ({', '.join(_MATCH_COLUMNS)}) "
             f"VALUES ({', '.join('?' for _ in _MATCH_COLUMNS)})",
@@ -315,5 +342,70 @@ def update_match_info(match_id: str, info: dict, db_path: Path = DEFAULT_DB_PATH
                 [*updates.values(), match_id])
             conn.commit()
         return True
+    finally:
+        conn.close()
+
+
+def replace_team_sets(match_id: str, side: str, sets: list[dict],
+                      db_path: Path = DEFAULT_DB_PATH) -> int:
+    """その試合のその陣営の構築の型（match_team_sets）を置き換える（2026-12-10）。
+
+    sets の各要素は {"pokemon", "form", "item", "ability", "mega_ability", "moves": [最大4つ]}。
+    続けて、使い手が決まっていない持ち物の発動（actions.kind=item・pokemon が NULL）を
+    構築の持ち物から埋める。ダブルバトルは同じ持ち物を1匹しか持てない（アイテムクローズ）ので、
+    持ち物の名前だけで1匹に決まる。その試合に出ていないポケモンなら埋めない。
+    Returns: 使い手を埋めた持ち物の発動の件数。
+    """
+    rows = []
+    for s in sets:
+        if not s.get("pokemon"):
+            continue
+        moves = [m for m in (s.get("moves") or []) if m][:4]
+        moves += [None] * (4 - len(moves))
+        rows.append([match_id, side, s["pokemon"], s.get("form") or None, s.get("item") or None,
+                     s.get("ability") or None, s.get("mega_ability") or None, *moves])
+    conn = _connect(db_path)
+    try:
+        conn.execute("DELETE FROM match_team_sets WHERE match_id = ? AND side = ?", (match_id, side))
+        cols = ["match_id"] + _TEAM_SET_COLUMNS
+        conn.executemany(
+            f"INSERT INTO match_team_sets ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            rows)
+        filled = _fill_item_owners(conn, match_id, side)
+        conn.commit()
+        return filled
+    finally:
+        conn.close()
+
+
+def _fill_item_owners(conn: sqlite3.Connection, match_id: str, side: str) -> int:
+    team_col = "player_team" if side == "自分" else "opponent_team"
+    row = conn.execute(f"SELECT {team_col} FROM matches WHERE match_id = ?", (match_id,)).fetchone()
+    appeared = set((row[0] or "").split(" / ")) if row else set()
+    owners: dict[str, list[str]] = {}
+    for pokemon, item in conn.execute(
+            "SELECT pokemon, item FROM match_team_sets WHERE match_id = ? AND side = ? "
+            "AND item IS NOT NULL", (match_id, side)):
+        owners.setdefault(item, []).append(pokemon)
+    filled = 0
+    for item, pokemons in owners.items():
+        if len(pokemons) != 1 or pokemons[0] not in appeared:
+            continue
+        cur = conn.execute(
+            "UPDATE actions SET pokemon = ? WHERE match_id = ? AND side = ? AND kind = 'item' "
+            "AND pokemon IS NULL AND detail = ?", (pokemons[0], match_id, side, item))
+        filled += cur.rowcount
+    return filled
+
+
+def load_team_sets(match_id: str, db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
+    """その試合の構築の型を読む（ランチャーの「試合の中身」用）。"""
+    if not Path(db_path).exists():
+        return []
+    conn = _connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM match_team_sets WHERE match_id = ? ORDER BY id", (match_id,))]
     finally:
         conn.close()

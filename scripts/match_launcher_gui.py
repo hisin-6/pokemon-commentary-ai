@@ -290,6 +290,9 @@ class MatchLauncherApp:
         head.pack(fill="x")
         for line in core.match_summary_lines(detail["match"]):
             ttk.Label(head, text=line).pack(anchor="w")
+        # 構築の型（持ち物・特性・技。選出入力か構築名のプリセットに登録した分・2026-12-10）
+        for line in core.team_set_lines(detail.get("team_sets") or []):
+            ttk.Label(head, text=line).pack(anchor="w")
 
         filters = ttk.Frame(win, padding=(8, 0))
         filters.pack(fill="x")

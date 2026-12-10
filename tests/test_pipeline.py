@@ -4010,6 +4010,17 @@ class TestUpdateMegaEvolution:
         slot = self.runner._battle_tracker._player[0]
         assert slot.mega_evolved is True
 
+    def test_mega_form_from_message(self):
+        """X/Y はメッセージの姿の名前で決める。読めなければ空のまま（2026-12-10）。"""
+        self.runner._update_mega_evolution(
+            self._ocr("リザードンは", "メガリザードンYに", "メガシンカした！"))
+        assert self.runner._battle_tracker._player[0].mega_form == "メガリザードンY"
+
+    def test_mega_form_unknown_when_x_y_not_read(self):
+        self.runner._update_mega_evolution(
+            self._ocr("リザードンは", "メガリザードンに", "メガシンカした！"))
+        assert self.runner._battle_tracker._player[0].mega_form == ""
+
     def test_opponent_side_also_matched(self):
         self.runner._update_mega_evolution(
             self._ocr("ミュウツーは", "メガミュウツーに", "メガシンカした！"))
@@ -4119,14 +4130,79 @@ class TestEffectivePokemonTypes:
         assert self.runner._effective_pokemon_types(p, self.clf) == ["ほのお", "ひこう"]
 
     def test_mega_with_override_uses_mega_types(self):
-        p = FieldPokemon(name="リザードン", on_field=True, mega_evolved=True)
+        p = FieldPokemon(name="リザードン", on_field=True, mega_evolved=True, mega_form="メガリザードンX")
         assert self.runner._effective_pokemon_types(p, self.clf) == ["ほのお", "ドラゴン"]
+
+    def test_mega_x_y_unknown_keeps_normal_types(self):
+        """X/Y が分からないリザードンは、片方に決めつけず元のタイプのまま（2026-12-10）。"""
+        p = FieldPokemon(name="リザードン", on_field=True, mega_evolved=True)
+        assert self.runner._effective_pokemon_types(p, self.clf) == ["ほのお", "ひこう"]
 
     def test_mega_without_override_falls_back_to_normal(self):
         """メガシンカしてもタイプ変化の登録が無い種（例: ピカチュウは実際はメガ進化不可だが
         テスト用に仮定）は通常タイプのまま。"""
         p = FieldPokemon(name="ピカチュウ", on_field=True, mega_evolved=True)
         assert self.runner._effective_pokemon_types(p, self.clf) == ["でんき"]
+
+
+class TestEffectiveTypesFromOwnSets:
+    """自分の型に登録したすがた・メガストーンでタイプ相性を計算する（2026-12-10）。"""
+
+    def setup_method(self):
+        self.runner = Pipeline.__new__(Pipeline)
+        self.runner._battle_tracker = BattleStateTracker()
+        self.clf = MagicMock()
+        self.clf.get_pokemon_types.side_effect = lambda name: {
+            "バクフーン": ["ほのお"], "リザードン": ["ほのお", "ひこう"]}.get(name)
+
+    def _own(self, *sets):
+        self.runner._own_sets_cache = list(sets)
+
+    def test_registered_form_types(self):
+        self._own({"pokemon": "バクフーン", "form": "ヒスイ", "item": ""})
+        mine = FieldPokemon(name="バクフーン", on_field=True)
+        theirs = FieldPokemon(name="バクフーン", on_field=True)
+        self.runner._battle_tracker._player.append(mine)
+        self.runner._battle_tracker._opponent.append(theirs)
+        with patch("src.pipeline.form_info", return_value={"types": ["ほのお", "ゴースト"]}):
+            assert self.runner._effective_pokemon_types(mine, self.clf) == ["ほのお", "ゴースト"]
+            # 同名ミラーでも相手の個体には自分の型を使わない
+            assert self.runner._effective_pokemon_types(theirs, self.clf) == ["ほのお"]
+
+    def test_registered_stone_decides_mega_types(self):
+        """メッセージから X/Y が読めなくても、登録したメガストーンで決める。"""
+        self._own({"pokemon": "リザードン", "form": "", "item": "リザードナイトＸ"})
+        mine = FieldPokemon(name="リザードン", on_field=True, mega_evolved=True)
+        self.runner._battle_tracker._player.append(mine)
+        assert self.runner._effective_pokemon_types(mine, self.clf) == ["ほのお", "ドラゴン"]
+        # メッセージで読めた姿があればそちらを優先する
+        mine.mega_form = "メガリザードンY"
+        assert self.runner._effective_pokemon_types(mine, self.clf) == ["ほのお", "ひこう"]
+
+    def test_mega_form_from_registered_stone(self):
+        self._own({"pokemon": "リザードン", "form": "", "item": "リザードナイトＹ"})
+        mine = FieldPokemon(name="リザードン", on_field=True)
+        self.runner._battle_tracker._player.append(mine)
+        self.runner._update_mega_evolution([{"text": t, "confidence": 0.9}
+                                            for t in ("リザードンは", "メガリザードンに", "メガシンカした！")])
+        assert mine.mega_form == "メガリザードンY"
+
+    def test_registered_opponent_form_types(self):
+        """相手の選出入力に登録したすがたも使う。自分の同名ポケモンには使わない。"""
+        self._own()
+        self.runner._opponent_sets_cache = [{"pokemon": "バクフーン", "form": "ヒスイ"}]
+        mine = FieldPokemon(name="バクフーン", on_field=True)
+        theirs = FieldPokemon(name="バクフーン", on_field=True)
+        self.runner._battle_tracker._player.append(mine)
+        self.runner._battle_tracker._opponent.append(theirs)
+        with patch("src.pipeline.form_info", return_value={"types": ["ほのお", "ゴースト"]}):
+            assert self.runner._effective_pokemon_types(theirs, self.clf) == ["ほのお", "ゴースト"]
+            assert self.runner._effective_pokemon_types(mine, self.clf) == ["ほのお"]
+
+    def test_no_render_sink_means_no_sets(self):
+        mine = FieldPokemon(name="バクフーン", on_field=True)
+        self.runner._battle_tracker._player.append(mine)
+        assert self.runner._effective_pokemon_types(mine, self.clf) == ["ほのお"]
 
 
 class TestTypeHintUsesMegaEvolution:
@@ -4145,7 +4221,7 @@ class TestTypeHintUsesMegaEvolution:
     def test_mega_charizard_x_becomes_weak_to_dragon(self):
         # メガリザードンX（ほのお/ドラゴン）はオンバーン（ひこう/ドラゴン）のドラゴン技にバツグン
         self.runner._battle_tracker._player.append(
-            FieldPokemon(name="リザードン", on_field=True, mega_evolved=True))
+            FieldPokemon(name="リザードン", on_field=True, mega_evolved=True, mega_form="メガリザードンX"))
         self.runner._battle_tracker._opponent.append(FieldPokemon(name="オンバーン", on_field=True))
         hint = self.runner._compute_type_hint()
         assert "オンバーンのドラゴン技はリザードンにバツグン" in hint
