@@ -6612,6 +6612,15 @@ class Pipeline:
                 # OCR 大文字かな誤読を補正してから分類（例: チエ→チェ, きよじゆ→きょじゅ）
                 normalized = _normalize_ocr_kana(move_candidate)
                 result = self._classifier.classify(normalized)
+                # 画面の数字が技名の頭にくっついた読み（「2ふぶき」・2026-12-10）。
+                # 「10まんボルト」のように数字で始まる技もあるので、数字を外した方が
+                # 技として高く一致する場合だけ外す
+                digits = re.match(r"[0-9０-９]+", normalized)
+                if digits and len(normalized) > digits.end():
+                    alt = self._classifier.classify(normalized[digits.end():])
+                    if alt.category == "move" and alt.score > result.score:
+                        move_candidate = move_candidate[digits.end():]
+                        result = alt
                 # score < 80 は誤検出リスクが高いため除外
                 # confident=False(80-90点台) でも category=move なら採用
                 if result.category != "move":
@@ -6621,12 +6630,25 @@ class Pipeline:
                 if len(result.canonical_ja) > len(move_candidate) * 1.5:
                     return False
                 move_name = result.canonical_ja or move_candidate
-                # not result.confident: 僅差の複数候補あり（2026-08-14・紛らわしい技ペア
-                # 対策。例: OCR断片「パワー」が「パワージェム」「パワーシェア」に同点で
-                # マッチするケース）。classify()側で降格済みのconfidentをそのまま尊重する
-                if (via_roster_fallback
-                        or not self._classifier.is_move_learnable(pokemon_name, move_name)
-                        or not result.confident):
+                # 推定（tentative）にする条件（2026-12-10改訂）:
+                #  - ロスター名前方一致救済を経由した
+                #  - そのポケモンが覚えない技（僅差の2位候補を覚えるならそちらを確定で採用）
+                #  - 僅差の2位候補（例: パワージェム⇔パワーシェア）もそのポケモンが覚える
+                # 一致度が80〜90点（「ハイバーボイス」等の1文字違い）でも、2位候補が無く
+                # そのポケモンが覚える技なら確定にする。以前は confident（90点以上）で
+                # ないだけで推定にしていたため、実機で推定の技の多くが読み違い1文字だった
+                runner_up = getattr(result, "runner_up_ja", "") or ""
+                is_learnable = self._classifier.is_move_learnable
+                if via_roster_fallback:
+                    tentative = True
+                elif not is_learnable(pokemon_name, move_name):
+                    if runner_up and is_learnable(pokemon_name, runner_up):
+                        log.info("[技ログ] %s は %s が覚えないため、僅差候補の %s を採用",
+                                 move_name, pokemon_name, runner_up)
+                        move_name = runner_up
+                    else:
+                        tentative = True
+                elif runner_up and is_learnable(pokemon_name, runner_up):
                     tentative = True
             else:
                 move_name = move_candidate
@@ -6673,6 +6695,16 @@ class Pipeline:
                             log.info("[技ログ] 「相手の」付きの再読で陣営を修正: %s（%s → 相手）",
                                      entry, a.get("side"))
                             a["side"] = "相手"
+                if not tentative:
+                    # 名前の頭が欠けた読み（「マンダの」）で推定登録した技を、後から
+                    # 欠けずに読めた同じ技で確定に上げる（2026-12-10・実機で残った推定2件）
+                    for tent in self._tentative_opponent_moves[:]:
+                        if tent["old_entry"] == entry:
+                            self._tentative_opponent_moves.remove(tent)
+                            log.info("[技ログ] 再読で推定を確定に変更: %s", entry)
+                    for a in getattr(self, "_action_log", []):
+                        if a.get("entry") == entry:
+                            a["tentative"] = False
                 log.debug("[技ログ] 同ターン同技の重複スキップ: %s", entry)
                 return False
             # 同じターンに技を記録済みのポケモンへの推定の技は追加しない（2026-12-10）。

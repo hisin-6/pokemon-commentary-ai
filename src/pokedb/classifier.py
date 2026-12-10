@@ -78,6 +78,10 @@ class ClassifyResult:
     canonical_ja: str    # DB に登録された正規の日本語名
     score:        float  # 類似スコア（0〜100）
     confident:    bool   # score >= CONFIDENT_THRESHOLD
+    # 僅差の2位候補があったか・その名前（2026-12-10）。技ログの使い手判定で
+    # 「そのポケモンが覚えるのはどちらか」で絞り込むのに使う
+    ambiguous:    bool = False
+    runner_up_ja: str  = ""
 
 
 _UNKNOWN = ClassifyResult(
@@ -200,6 +204,8 @@ class PokeClassifier:
                     # confident は _best_match が僅差候補判定込みで計算した値を
                     # そのまま使う（2026-08-14・紛らわしい技ペア対策）
                     confident=result.confident,
+                    ambiguous=result.ambiguous,
+                    runner_up_ja=result.runner_up_ja,
                 )
 
         if best.score < CANDIDATE_THRESHOLD:
@@ -263,6 +269,8 @@ class PokeClassifier:
             canonical_ja=matched_ja,
             score=float(score),
             confident=score >= CONFIDENT_THRESHOLD and not ambiguous,
+            ambiguous=ambiguous,
+            runner_up_ja=runner_up[0] if ambiguous else "",
         )
 
     # ── バッチ分類 ───────────────────────────────────────────────────────────

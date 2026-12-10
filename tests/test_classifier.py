@@ -356,6 +356,15 @@ class TestAmbiguousMoveDisambiguation:
         assert result.category == CATEGORY_MOVE
         assert result.confident is False
 
+    def test_ambiguous_result_reports_runner_up(self, clf_ambiguous):
+        """僅差の2位候補の名前を結果に含める（技ログで「そのポケモンが覚えるのは
+        どちらか」で絞り込むため・2026-12-10）。"""
+        result = clf_ambiguous.classify("れいとう")
+        assert result.ambiguous is True
+        assert {result.canonical_ja, result.runner_up_ja} == {"れいとうパンチ", "れいとうビーム"}
+        exact = clf_ambiguous.classify("れいとうパンチ")
+        assert (exact.ambiguous, exact.runner_up_ja) == (False, "")
+
     def test_exact_match_remains_confident_despite_similar_entries(self, clf_ambiguous):
         """完全一致（フルネーム入力）は僅差候補があっても正読として扱い、
         confidentに格上げされたままにする（回帰ガード: マージン導入で
@@ -698,3 +707,4 @@ class TestClassifyResult:
         assert r.canonical_ja == "ピカチュウ"
         assert r.score == 95.0
         assert r.confident is True
+

@@ -2755,6 +2755,78 @@ class TestTryRegisterRosterFallback:
                                       is_main_ocr=True)
         assert self._sides() == [("ダストシュート", "相手")]
 
+    def _set_scored_classifier(self, results, learnable):
+        """results: 入力文字列 → (技名, 点数, 僅差の2位候補)。learnable: 覚える技の集合。"""
+        class _Result:
+            def __init__(self, category, score, canonical_ja, runner_up=""):
+                self.category, self.score, self.canonical_ja = category, score, canonical_ja
+                self.confident = score >= 90 and not runner_up
+                self.runner_up_ja = runner_up
+
+        def classify(text):
+            if text == "ボーマンダ":
+                return _Result("pokemon", 100, "ボーマンダ")
+            if text in results:
+                name, score, runner = results[text]
+                return _Result("move", score, name, runner)
+            return _Result("other", 0, text)
+
+        clf = MagicMock()
+        clf.classify.side_effect = classify
+        clf.is_move_learnable.side_effect = lambda _p, m: m in learnable
+        self.runner._classifier = clf
+        self.runner._battle_tracker._player.append(FieldPokemon(name="ボーマンダ", on_field=True))
+
+    def _register(self, move_text):
+        events = [_ocr("ボーマンダの", y_center=800.0), _ocr(move_text, y_center=800.0)]
+        Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+
+    def test_low_score_learnable_move_is_confirmed(self):
+        """「ハイバーボイス」（85.7点・2位候補なし）でも覚える技なら確定（2026-12-10）。"""
+        self._set_scored_classifier({"ハイバーボイス": ("ハイパーボイス", 85.7, "")},
+                                    learnable={"ハイパーボイス"})
+        self._register("ハイバーボイス!")
+        assert self.runner._move_log == ["T0:ボーマンダのハイパーボイス"]
+        assert self.runner._tentative_opponent_moves == []
+
+    def test_ambiguous_picks_the_learnable_candidate(self):
+        """僅差の2候補のうち、覚えるのが2位候補だけならそちらを確定で採用する。"""
+        self._set_scored_classifier({"ーボイス": ("エコーボイス", 90.0, "ハイパーボイス")},
+                                    learnable={"ハイパーボイス"})
+        self._register("ーボイス")
+        assert self.runner._move_log == ["T0:ボーマンダのハイパーボイス"]
+        assert self.runner._tentative_opponent_moves == []
+
+    def test_ambiguous_both_learnable_stays_tentative(self):
+        self._set_scored_classifier({"ーボイス": ("エコーボイス", 90.0, "ハイパーボイス")},
+                                    learnable={"ハイパーボイス", "エコーボイス"})
+        self._register("ーボイス")
+        assert self.runner._move_log == ["T0:ボーマンダのエコーボイス"]
+        assert len(self.runner._tentative_opponent_moves) == 1
+
+    def test_leading_digit_noise_is_removed(self):
+        """「2ふぶき」は数字を外した方が技として高く一致するので外す（実機17-24-15）。"""
+        self._set_scored_classifier({"2りゅうせいぐん": ("りゅうせいぐん", 85.0, ""),
+                                     "りゅうせいぐん": ("りゅうせいぐん", 100.0, "")},
+                                    learnable={"りゅうせいぐん"})
+        self._register("2りゅうせいぐん!")
+        assert self.runner._move_log == ["T0:ボーマンダのりゅうせいぐん"]
+        assert self.runner._tentative_opponent_moves == []
+
+    def test_clean_reread_confirms_tentative_move(self):
+        """名前の頭が欠けた読み（「マンダの」）で推定にした技は、欠けずに読めた同じ技で
+        確定に上げる（2026-12-10・実機16-56-13/16-40-36で推定が残っていた）。"""
+        self._set_scored_classifier({"ハイパーボイス": ("ハイパーボイス", 100.0, "")},
+                                    learnable={"ハイパーボイス"})
+        self.runner._action_log = []
+        self.runner._now = lambda: 1.0
+        for name in ("マンダの", "ボーマンダの"):
+            events = [_ocr(name, y_center=800.0), _ocr("ハイパーボイス!", y_center=800.0)]
+            Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self.runner._move_log == ["T0:ボーマンダのハイパーボイス"]
+        assert self.runner._tentative_opponent_moves == []
+        assert [a["tentative"] for a in self.runner._action_log] == [False]
+
     def test_direct_match_with_unlearnable_move_becomes_tentative(self):
         """ロスター前方一致救済を経由せず直接分類できた場合でも、そのポケモンが
         学習できない技だと判明したら tentative 扱いにする（断片一致幽霊技対策の
