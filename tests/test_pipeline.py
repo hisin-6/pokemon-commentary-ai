@@ -1568,6 +1568,28 @@ class TestBattlePhaseClassifier:
         clf.detect(self._ocr_list("通信待機中"))
         assert clf._faint_guard is False
 
+    def test_comm_exit_pending_during_exit_grace(self):
+        """通信待機中が消えて退出猶予に入ったフレームだけ comm_exit_pending が立つ
+        （密集OCRを move_used 確定より前に始めるため・2026-12-12）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        clf.detect(self._ocr_list("たたかう"))      # battle_start
+        t["now"] = 10.0
+        clf.detect(self._ocr_list("通信待機中"))
+        assert clf.comm_exit_pending is False
+        t["now"] = 11.0
+        clf.detect(self._ocr_list("通信待機中"))    # 通信フェーズ確定
+        assert clf.comm_exit_pending is False
+        t["now"] = 12.0
+        assert clf.detect(self._ocr_list("ボーマンダの", "ハイパーボイス!")) is None
+        assert clf.comm_exit_pending is True        # 猶予中: まだ move_used ではない
+        t["now"] = 14.5
+        assert clf.detect(self._ocr_list("通信待機中")) is None
+        assert clf.comm_exit_pending is False       # 再表示されたら下りる
+        t["now"] = 18.0
+        assert clf.detect(self._ocr_list("バツグンだ")) == "move_used"
+        assert clf.comm_exit_pending is False
+
     def test_info_panel_after_faint_then_command_without_panel(self):
         """気絶のあとでも、パネルを閉じたコマンド画面（「様子を見る」だけ読めた）ならturn_start。"""
         t = {"now": 0.0}

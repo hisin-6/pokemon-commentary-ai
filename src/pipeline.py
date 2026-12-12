@@ -747,6 +747,9 @@ class BattlePhaseClassifier:
         self._comm_streak_start: float | None = None  # communication 連続検出の開始時刻
         self._comm_active = False                     # 確定済み通信フェーズ中か
         self._last_comm_seen = float("-inf")          # 最後に communication を検出した時刻
+        # 通信待機中の表示が消えて退出猶予（_COMM_EXIT_GRACE_SEC）に入っているフレームか。
+        # パイプラインはこれを見て密集OCRを move_used 確定より前に始める（2026-12-12）
+        self.comm_exit_pending = False
         # turn_start脱出弁・faint再アーム用の追跡
         self._last_cmd_seen = float("-inf")           # 最後に command_select を見た時刻
         self._cmd_session_start: float | None = None  # 現在のコマンドセッションの開始時刻
@@ -797,6 +800,7 @@ class BattlePhaseClassifier:
         引っかかって move_used 後の turn_start が永久に発火できなくなるため、
         必ず communication→unknown→(次フレームで実フェーズ) の順に遷移させる。
         """
+        self.comm_exit_pending = False
         if raw == "battle_end":
             self._comm_streak_start = None
             self._comm_active = False
@@ -812,6 +816,7 @@ class BattlePhaseClassifier:
         self._comm_streak_start = None
         if self._comm_active:
             if now - self._last_comm_seen < self._COMM_EXIT_GRACE_SEC:
+                self.comm_exit_pending = True
                 return "communication"
             self._comm_active = False
             return "unknown"  # 退場確定の合成フレーム（communication→unknown 遷移で move_used 発火）
@@ -3302,6 +3307,11 @@ class Pipeline:
         self._last_ocr_time: float = 0.0                  # 定期OCR用タイマー
         self._PERIODIC_OCR_INTERVAL_BATTLE = 1.5         # バトル中: 終了画面を取りこぼさないよう短め
         self._PERIODIC_OCR_INTERVAL_IDLE   = 3.0         # バトル外: 重くならないよう長め
+        # 動画モードのバトル中の定期OCR間隔（動画内の秒）。動画モードでは定期OCRを動画内時間で
+        # 決める（2026-12-12）。以前は実時間（perf_counter）で決めており、OCRの処理時間の
+        # ブレで回すたびに読むフレームが変わり、ターン最初の技メッセージを読んだり逃したり
+        # していた（実機16-56-13のT3ハイパーボイス: 12-10は読めて12-11は逃した）
+        self._PERIODIC_OCR_INTERVAL_VIDEO_BATTLE = 1.0
         self._battle_tracker = BattleStateTracker()       # 戦況累積
         self._hpbar_analyzer = HpBarAnalyzer()             # HPバーピクセル解析
         # スロット占有者交代時にアナライザーの安定化状態をリセットする配線
@@ -3340,6 +3350,7 @@ class Pipeline:
         self._commentary_history: list[str] = []
         self._dense_scan_remaining: int = 0  # move_used後の高密度メッセージROIスキャン残りフレーム数
         self._dense_scan_start_turn: int | None = None  # dense scan起点ターン（技ログのターン番号固定用）
+        self._dense_scan_early: bool = False  # 通信待機中が消えた時点で（move_used前に）始めた密集OCRか
         self._last_full_ocr_results: list[dict] = []  # メインOCR最新結果（dense scan時の使い手特定に使用）
         self._move_log: list[str] = []   # OCRから検出した「使われた技」のリングバッファ
         # 技エントリ文字列 → 効果タグ（"バツグン"等）。「（推定）」と同じく表示時
@@ -3694,8 +3705,14 @@ class Pipeline:
 
                 # ── 差分検出（静止フレームの OCR スキップ用）────────────────
                 diff_changed, diff_score = self._diff_detector.detect(frame)
-                now = time.perf_counter()
-                _interval = self._PERIODIC_OCR_INTERVAL_BATTLE if self._battle_active else self._PERIODIC_OCR_INTERVAL_IDLE
+                # 動画モードは動画内時間、ライブは実時間で定期OCRを判定する
+                _ocr_clock = self._now if self._video_now is not None else time.perf_counter
+                now = _ocr_clock()
+                if self._battle_active:
+                    _interval = (self._PERIODIC_OCR_INTERVAL_VIDEO_BATTLE if self._video_now is not None
+                                 else self._PERIODIC_OCR_INTERVAL_BATTLE)
+                else:
+                    _interval = self._PERIODIC_OCR_INTERVAL_IDLE
                 periodic_ocr = (now - self._last_ocr_time) >= _interval
 
                 if diff_changed or periodic_ocr:
@@ -3703,7 +3720,7 @@ class Pipeline:
                     reason = "diff" if diff_changed else "periodic"
                     t_ocr = time.perf_counter()
                     ocr_results = run_ocr(self._reader, frame)
-                    self._last_ocr_time = time.perf_counter()
+                    self._last_ocr_time = _ocr_clock()
                     self._last_full_ocr_results = ocr_results  # dense scan時の使い手特定用にキャッシュ
                     ocr_texts = [r["text"] for r in ocr_results if r["confidence"] >= 0.4]
                     if self._battle_active and ocr_texts:
@@ -3864,6 +3881,30 @@ class Pipeline:
                                 self._last_ball_yolo = ball_state
                                 log.debug(f"[YOLO/balls] フェーズ確定後に検出: {ball_state.summary()}")
 
+                    # ── 通信待機中が消えた時点で密集OCRを先に始める（2026-12-12）──────────
+                    # move_used は通信待機中が消えてから退出猶予3秒後に確定するため、そこから
+                    # 密集OCRを始めるとターン最初のメッセージ（まもる・ねこだまし等の先制技、
+                    # メガシンカ、いちばん速いポケモンの技）は全体OCRがたまたま当たった時しか
+                    # 読めなかった（実機16-56-13のT3ハイパーボイス・回すたびに読めたり逃したり）。
+                    # 相手を見るパネル等でバッジが隠れただけのケースでは始めず、早めに始めた後で
+                    # 通信待機中が再び見えたら止める。
+                    _clf = self._phase_classifier
+                    if self._battle_active and event_type != "move_used":
+                        _texts_now = {r["text"] for r in ocr_results if r["confidence"] >= 0.4}
+                        if (_clf.comm_exit_pending and self._dense_scan_remaining <= 0
+                                and not BattlePhaseClassifier._is_info_panel(_texts_now)):
+                            self._dense_scan_start_turn = self._battle_tracker.game_turn
+                            self._dense_scan_remaining = 9999
+                            self._dense_scan_early = True
+                            log.info("[密集OCR] 通信待機中が消えた → 密集OCRを先に開始（T%s）",
+                                     self._dense_scan_start_turn)
+                        elif (self._dense_scan_early and _clf._comm_active
+                                and not _clf.comm_exit_pending):
+                            self._dense_scan_remaining = 0
+                            self._dense_scan_start_turn = None
+                            self._dense_scan_early = False
+                            log.info("[密集OCR] 通信待機中が再表示 → 先に始めた密集OCRを停止")
+
                     if event_type:
                         # move_used 検知時は品質チェック結果に関わらず dense scan を即起動する。
                         # オンライン対戦では move_used 直後に「通信中」（OCR 1件）となり品質チェックを
@@ -3878,6 +3919,7 @@ class Pipeline:
                             # ダブルバトルではバトルアニメーションが2分を超えることがあり、
                             # 90フレーム（約54秒）では技テキストを取りこぼす。
                             self._dense_scan_remaining = 9999
+                            self._dense_scan_early = False
                             log.debug("[密集OCR] move_used 検知 → dense scan 開始（turn_startまで継続）")
 
                         # turn_start / battle_start / battle_end: dense scan を停止する。
@@ -3886,6 +3928,7 @@ class Pipeline:
                         if event_type in ("turn_start", "battle_start", "battle_end") and self._dense_scan_remaining > 0:
                             self._dense_scan_remaining = 0
                             self._dense_scan_start_turn = None
+                            self._dense_scan_early = False
                             log.debug("[密集OCR] %s 検知 → dense scan 停止", event_type)
 
                         # ターンカウント前の品質チェック
