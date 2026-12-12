@@ -7460,11 +7460,46 @@ class Pipeline:
                 log.debug("[技ログ] _find_attacker 投機的候補を採用: %s", speculative)
             return speculative
 
-        def _try_register_opponent_attack(move_cand: str) -> bool:
+        def _name_hint_from(prefix: str) -> str | None:
+            """「相手の」と技名の間に読めた、使い手名の切れ端を取り出す（2026-12-12）。
+            例: 「あいて相手ヌ」→「ヌ」（アシレーヌの頭が欠けた読み）。
+            「相手」「あいて」より後ろの部分だけを見る。何も残らなければ None。
+            """
+            rest = prefix
+            for kw in ("相手", "あいて"):
+                k = rest.rfind(kw)
+                if k >= 0:
+                    rest = rest[k + len(kw):]
+            rest = rest.strip().lstrip("のは").strip()
+            if not rest or _is_invalid_pokemon(rest) or len(rest) > 6:
+                return None
+            return rest
+
+        _SMALL_KANA = str.maketrans("ァィゥェォッャュョヮ", "アイウエオツヤユヨワ")
+
+        def _hint_fits(name: str, hint: str) -> bool:
+            """切れ端の文字が、名前の中に同じ順番で全部入っているか（小さい字は大きい字とみなす）。
+            頭が欠けた「ヌ」（アシレーヌ）も、真ん中が抜けた「オオラ」（オオニューラ）・
+            「ヤバヤ」（ヤバソチャ）も合う。"""
+            n = _normalize_ocr_kana(name).translate(_SMALL_KANA)
+            it = iter(n)
+            return all(ch in it for ch in _normalize_ocr_kana(hint).translate(_SMALL_KANA))
+
+        def _opponents_matching_hint(hint: str) -> list[str]:
+            """場にいる相手（気絶していない）のうち、切れ端と合うもの。"""
+            return [p.name for p in self._battle_tracker._opponent
+                    if p.on_field and not p.fainted and _hint_fits(p.name, hint)]
+
+        def _try_register_opponent_attack(move_cand: str, name_hint: str | None = None) -> bool:
             """「相手の[move_cand]」パターンの技登録。
             move_cand が「ポケモン略称+技名」の連結OCR誤読の場合は分割して正しい使い手で登録。
             例: 「イエてだすけ」→ イエッサンのてだすけ として登録。
             通常ケースは _find_attacker_from_full_ocr → _get_active_opponent_name の順で使い手を特定。
+
+            name_hint（使い手名の切れ端・例「ヌ」）があるときは、場にいる相手のうち切れ端と
+            合う（_hint_fits）1匹を使い手にする。切れ端と合わない候補は採らない
+            （実機17-10-48のT4: 「相手 / ヌの / まもる」が、キャッシュに残っていた直前の
+            メガシンカのメッセージ「バクーダは」のせいでバクーダの技になっていた）。
             """
             cleaned_cand = move_cand.rstrip("！!」、")
             if not cleaned_cand:
@@ -7521,12 +7556,24 @@ class Pipeline:
                                 and recent.endswith(f"の{canonical_move}")):
                             log.debug("[技ログ] 同ターン同技が登録済みのためスキップ: %s", canonical_move)
                             return False
+            if name_hint:
+                hinted = _opponents_matching_hint(name_hint)
+                if len(hinted) == 1:
+                    log.info("[技ログ] 使い手名の切れ端「%s」→ 場にいる相手の %s と判定",
+                             name_hint, hinted[0])
+                    return _try_register(hinted[0], cleaned_cand, is_opponent=True)
             attacker = _find_attacker_from_full_ocr()
+            if attacker and name_hint and not _hint_fits(attacker, name_hint):
+                log.info("[技ログ] 使い手候補 %s は切れ端「%s」と合わないので採らない",
+                         attacker, name_hint)
+                attacker = None
             if attacker:
                 return _try_register(attacker, cleaned_cand, is_opponent=True)
             # フォールバック: 場に1匹しかいなければ仮確定（仮確定・後付け修正の対象）。
             # 2匹とも場にいる場合は _get_active_opponent_name が None を返すため未登録のまま
             fallback = _get_active_opponent_name()
+            if fallback and name_hint and not _hint_fits(fallback, name_hint):
+                fallback = None
             if fallback:
                 return _try_register(fallback, cleaned_cand, is_opponent=True, tentative=True)
             return False
@@ -7598,7 +7645,7 @@ class Pipeline:
                 if _is_invalid_pokemon(poke_name):
                     # 「相手の[技]」→ _try_register_opponent_attack で使い手特定+分割誤読修正
                     if "相手" in poke_name or "あいて" in poke_name:
-                        _try_register_opponent_attack(m.group(2))
+                        _try_register_opponent_attack(m.group(2), _name_hint_from(poke_name))
                 else:
                     _try_register(poke_name, m.group(2), is_player=m.start() == 0)
 

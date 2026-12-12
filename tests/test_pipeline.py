@@ -3188,6 +3188,98 @@ class TestOpponentAttackFallbackAmbiguity:
         assert self.runner._move_log == ["T0:ガブリアスのじだんだ"]
 
 
+class TestOpponentAttackNameFragment:
+    """「相手の」と技名の間に使い手名の切れ端だけ読めたとき（2026-12-12）。
+
+    実機17-10-48のT4: 密集OCRで「あいて / 相手 / ヌの / まもる」（アシレーヌの頭が欠けた）
+    と読めたのに、キャッシュに残っていた直前のメガシンカのメッセージ「バクーダは」から
+    バクーダの技として登録されていた。切れ端と名前の末尾が合う場の相手を使い手にする。
+    """
+
+    def setup_method(self):
+        self.runner = Pipeline.__new__(Pipeline)
+        self.runner._battle_tracker = BattleStateTracker()
+        self.runner._tentative_opponent_moves = []
+        self.runner._battle_active = True
+        self.runner._dense_scan_start_turn = None
+        self.runner._move_log = []
+        self.runner._MAX_MOVE_LOG = 8
+        self.runner._dense_scan_remaining = 0
+        self.runner._last_full_ocr_results = []
+        TestOpponentAttackFallbackAmbiguity._set_classifier(
+            self, moves={"まもる"}, pokemon={"バクーダ": "バクーダ", "アシレーヌ": "アシレーヌ"})
+
+    _FRAGMENT_EVENTS = [
+        _ocr("相手", y_center=800.0),
+        _ocr("あいて", y_center=800.0),
+        _ocr("ヌの", y_center=800.0),
+        _ocr("まもる", y_center=800.0),
+    ]
+
+    def _field(self, *names):
+        for n in names:
+            self.runner._battle_tracker._opponent.append(FieldPokemon(name=n, on_field=True))
+
+    def test_fragment_picks_matching_opponent_over_stale_cache(self):
+        self._field("バクーダ", "アシレーヌ")
+        # 直前のメガシンカのメッセージが全体OCRのキャッシュに残っている
+        self.runner._last_full_ocr_results = [
+            _ocr("相手の", y_center=800.0),
+            _ocr("バクーダは", y_center=800.0),
+            _ocr("メガバクーダに", y_center=800.0),
+        ]
+        Pipeline._update_move_log(self.runner, self._FRAGMENT_EVENTS, is_main_ocr=False)
+        assert self.runner._move_log == ["T0:アシレーヌのまもる"]
+
+    def test_fragment_matching_nobody_does_not_use_stale_cache(self):
+        self._field("バクーダ", "フシギバナ")
+        self.runner._last_full_ocr_results = [_ocr("バクーダは", y_center=800.0)]
+        Pipeline._update_move_log(self.runner, self._FRAGMENT_EVENTS, is_main_ocr=False)
+        assert self.runner._move_log == []
+
+    def test_fragment_rejects_single_on_field_fallback_that_does_not_match(self):
+        self._field("バクーダ")
+        Pipeline._update_move_log(self.runner, self._FRAGMENT_EVENTS, is_main_ocr=False)
+        assert self.runner._move_log == []
+
+    def test_fragment_matching_two_opponents_falls_back_to_old_rules(self):
+        # 末尾が同じ2匹（ヌ）→ 切れ端では決めない。キャッシュの候補も切れ端と合わなければ採らない
+        TestOpponentAttackFallbackAmbiguity._set_classifier(
+            self, moves={"まもる"},
+            pokemon={"アシレーヌ": "アシレーヌ", "ハリーセヌ": "ハリーセヌ"})
+        self._field("アシレーヌ", "ハリーセヌ")
+        self.runner._last_full_ocr_results = [_ocr("アシレーヌの", y_center=800.0)]
+        Pipeline._update_move_log(self.runner, self._FRAGMENT_EVENTS, is_main_ocr=False)
+        assert self.runner._move_log == ["T0:アシレーヌのまもる"]
+
+    def test_fragment_with_missing_middle_still_matches(self):
+        """真ん中が抜けた読み（実機:「ヤバヤのトリリーム」＝ヤバソチャ・小さいャが大きいヤ）。"""
+        TestOpponentAttackFallbackAmbiguity._set_classifier(
+            self, moves={"トリックルーム"}, pokemon={"ヤバソチャ": "ヤバソチャ"})
+        # 技名の読み崩れは分類器側で吸収される想定なので、ここでは技名は正しく読めた形にする
+        self._field("ヤバソチャ", "オオニューラ")
+        events = [
+            _ocr("あいて", y_center=800.0),
+            _ocr("相手", y_center=800.0),
+            _ocr("ヤバヤの", y_center=800.0),
+            _ocr("トリックルーム", y_center=800.0),
+        ]
+        self.runner._last_full_ocr_results = [_ocr("オオニューラの", y_center=800.0)]
+        Pipeline._update_move_log(self.runner, events, is_main_ocr=False)
+        assert self.runner._move_log == ["T0:ヤバソチャのトリックルーム"]
+
+    def test_full_name_message_unchanged(self):
+        self._field("バクーダ", "アシレーヌ")
+        events = [
+            _ocr("あいて", y_center=800.0),
+            _ocr("相手の", y_center=800.0),
+            _ocr("アシレーヌの", y_center=800.0),
+            _ocr("まもる!", y_center=800.0),
+        ]
+        Pipeline._update_move_log(self.runner, events, is_main_ocr=True)
+        assert self.runner._move_log == ["T0:アシレーヌのまもる"]
+
+
 class TestMoveSingleDispatch:
     """技ごとの実況（move_single）: _update_move_log が技エントリを確定登録した瞬間に
     _dispatch_commentary を event_type="move_single" で呼ぶことの回帰ガード。"""
