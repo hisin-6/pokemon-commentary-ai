@@ -1513,6 +1513,99 @@ class TestBattlePhaseClassifier:
         t["now"] = 40.0
         assert clf.detect(self._ocr_list("たたかう")) == "turn_start"  # T2
 
+    # 実機17-24-15の11分38秒: 代わりを選ぶ途中で開いた「様子を見る」パネル（0/135は低conf）
+    _PANEL_AFTER_FAINT = ("ゆき状態", "3/5", "能力", "ステータス", "commanロ", "43", "ヒシン",
+                          "でんき", "でんじほう", "8/8", "ヒードラン", "76/196", "様子を見る")
+
+    def _to_faint_after_move(self, clf, t):
+        """battle_start → move_used → faint まで進める（気絶のあとの状態を作る）。"""
+        assert clf.detect(self._ocr_list("たたかう")) == "battle_start"
+        t["now"] = 10.0
+        clf.detect(self._ocr_list("通信中"))
+        t["now"] = 11.0
+        clf.detect(self._ocr_list("通信中"))
+        t["now"] = 15.0
+        assert clf.detect(self._ocr_list("バツグンだ")) == "move_used"
+        t["now"] = 20.0
+        assert clf.detect(self._ocr_list("ライチュウ", "0/135", "様子を見る", "能力",
+                                         "ステータス")) == "faint"
+
+    def test_info_panel_after_faint_is_not_turn_start(self):
+        """気絶のあと、代わりを選ぶ途中で開いた「様子を見る」パネルでturn_startを出さない。
+        交代のあとの本物のコマンド画面で出す（2026-12-12・実機17-24-15のT4）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        self._to_faint_after_move(clf, t)
+        t["now"] = 80.0
+        assert clf.detect(self._ocr_list(*self._PANEL_AFTER_FAINT)) is None
+        t["now"] = 81.0
+        assert clf.detect(self._ocr_list("交代する", "やめる")) == "switch"
+        t["now"] = 120.0
+        clf.detect(self._ocr_list("ゴリランダー"))
+        t["now"] = 121.0
+        assert clf.detect(self._ocr_list("様子を見る", "たたかう")) == "turn_start"
+
+    def test_info_panel_after_faint_survives_communication_blip(self):
+        """パネルが開く直前に「通信待機中」が一瞬（1フレーム）映ってもガードは外れない
+        （2026-12-12・実機17-24-15の回し直し: 277.6秒に「通ル待機中」conf0.12）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        self._to_faint_after_move(clf, t)
+        t["now"] = 77.6
+        clf.detect([{"text": "通ル待機中", "confidence": 0.12}])
+        t["now"] = 78.1
+        assert clf.detect(self._ocr_list(*self._PANEL_AFTER_FAINT)) is None
+        assert clf._faint_guard is True
+
+    def test_faint_guard_cleared_by_confirmed_communication(self):
+        """通信待機中が確定（0.7秒以上続く）したらガードを下ろす（相手だけが倒れたターン等）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        self._to_faint_after_move(clf, t)
+        t["now"] = 30.0
+        clf.detect(self._ocr_list("通信待機中"))
+        t["now"] = 31.0
+        clf.detect(self._ocr_list("通信待機中"))
+        assert clf._faint_guard is False
+
+    def test_info_panel_after_faint_then_command_without_panel(self):
+        """気絶のあとでも、パネルを閉じたコマンド画面（「様子を見る」だけ読めた）ならturn_start。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        self._to_faint_after_move(clf, t)
+        t["now"] = 40.0
+        clf.detect(self._ocr_list("ゴリランダー"))
+        t["now"] = 41.0
+        assert clf.detect(self._ocr_list("command", "45", "様子を見る", "ただかう")) == "turn_start"
+
+    def test_info_panel_without_faint_is_still_turn_start(self):
+        """気絶がなければ、コマンド画面の途中で開いたパネルでもturn_startを出す
+        （診断JSONL 081225・140359の本物のターン開始を落とさない）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        assert clf.detect(self._ocr_list("たたかう")) == "battle_start"
+        t["now"] = 10.0
+        clf.detect(self._ocr_list("通信中"))
+        t["now"] = 11.0
+        clf.detect(self._ocr_list("通信中"))
+        t["now"] = 15.0
+        assert clf.detect(self._ocr_list("バツグンだ")) == "move_used"
+        t["now"] = 40.0
+        assert clf.detect(self._ocr_list("様子を見る", "能力", "ステータス", "command")) == "turn_start"
+
+    def test_faint_guard_cleared_by_strong_command_keyword(self):
+        """気絶のあとでも「たたかう」を見たらガードを下ろし、以後のパネルは通常どおり扱う。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        self._to_faint_after_move(clf, t)
+        t["now"] = 40.0
+        clf.detect(self._ocr_list("ゴリランダー"))
+        t["now"] = 41.0
+        assert clf.detect(self._ocr_list("たたかう")) == "turn_start"
+        assert clf._faint_guard is False
+        assert clf._apply_faint_guard("command_select",
+                                      self._ocr_list(*self._PANEL_AFTER_FAINT)) == "command_select"
+
     def test_detect_move_used_on_communication_to_animation(self):
         """move_used は 通信待機中→バトルアニメーション の遷移で発火する（Champions方式）。
 

@@ -666,6 +666,10 @@ class BattlePhaseClassifier:
     # 通信待機中の画面にも「様子を見る」は出るが、通信の判定を先に行うので影響しない。
     # 診断JSONL 19本のリプレイで、増えたターン開始はすべて実際のコマンド画面だった
     _COMMAND_KW    = {"たたかう", "どうする", "様子を見る", "ログを見る"}
+    # 上のうち、コマンド画面以外（「様子を見る」で開くパネル）にも出たままになるもの（2026-12-12）。
+    # ひんしのポケモンの代わりを選ぶ途中でもパネルは開けるため、気絶のあとはこれだけでは
+    # コマンド画面とみなさない（_faint_guard 参照）
+    _WEAK_COMMAND_KW = {"様子を見る", "ログを見る"}
     # 「こうたい」「ポケモンをえらんで」はSV版UIのラベル。Championsでは「交代する」
     # （conf0.99〜1.00で安定検出・診断ログ実測）を使うため追加。
     _SWITCH_KW     = {"こうたい", "ポケモンをえらんで", "交代する"}
@@ -748,6 +752,10 @@ class BattlePhaseClassifier:
         self._cmd_session_start: float | None = None  # 現在のコマンドセッションの開始時刻
         self._last_turn_start_fired = float("-inf")   # 最後に turn_start / battle_start が確定した時刻
         self._last_faint_seen = float("-inf")         # 最後に faint フェーズを見た時刻
+        # 気絶のあと、代わりを選ぶ途中で開いた「様子を見る」パネルをコマンド画面と取り違えない
+        # ためのガード（2026-12-12・実機17-24-15のT4）。faint を見たら立て、交代の画面・
+        # 確定した通信待機中・「たたかう」等のはっきりしたコマンド画面を見たら下ろす
+        self._faint_guard = False
 
     def set_processing(self, v: bool) -> None:
         self._is_processing = v
@@ -841,12 +849,53 @@ class BattlePhaseClassifier:
             return "animation"
         return "unknown"
 
+    @staticmethod
+    def _is_info_panel(texts: set[str]) -> bool:
+        """「様子を見る」で開くパネル（「能力」「ステータス」タブ、または相手を見るパネル）か。"""
+        if any("能力" in t for t in texts) and any("ステータス" in t for t in texts):
+            return True
+        return any("戦闘中" in t or "たたかえない" in t or "たたかえる" in t for t in texts)
+
+    def _apply_faint_guard(self, raw: str, ocr_results: list[dict]) -> str:
+        """気絶のあとの「様子を見る」パネルを command_select から外す（2026-12-12）。
+
+        実機17-24-15: ライチュウがひんしになり、代わりを選ぶ途中でプレイヤーが「様子を見る」
+        パネルを開いた。パネル下の「様子を見る」ボタンで command_select と判定され、さらに
+        そのフレームではパネル内の「0/135」の確からしさが0.12で faint にならなかったため、
+        faint→command_select の遷移でT4のturn_startが交代より前に出た。
+        パネル自体はふつうのコマンド画面の途中でも開くので（診断JSONL 081225・140359）、
+        パネルだけでは外さず、気絶を見てからはっきりしたコマンド画面を見るまでに限る。
+        ガードは交代の画面・確定した通信待機中（detect 側）・「たたかう」等で下ろす。
+        """
+        if raw == "faint":
+            self._faint_guard = True
+            return raw
+        # 通信待機中は raw では下ろさず、平滑化で確定してから detect 側で下ろす。実機17-24-15の
+        # 回し直しで、ひんしのあとパネルが開く直前に「通ル待機中」(conf0.12)が0.1秒だけ映り、
+        # 1フレームでガードが外れてT4のturn_startが早まった
+        if raw in ("switch_select", "battle_end", "selection_screen"):
+            self._faint_guard = False
+            return raw
+        if raw != "command_select":
+            return raw
+        texts = {r["text"] for r in ocr_results if r["confidence"] >= 0.4}
+        strong_kw = (self._COMMAND_KW - self._WEAK_COMMAND_KW) | self._TECH_SELECT_KW
+        if any(kw in t for kw in strong_kw for t in texts):
+            self._faint_guard = False
+            return raw
+        if self._faint_guard and self._is_info_panel(texts):
+            log.debug("[フェーズ] 気絶後の「様子を見る」パネル → command_select とみなさない")
+            return "unknown"
+        return raw
+
     def detect(self, ocr_results: list[dict]) -> str | None:
         """フェーズ遷移からイベントを返す。イベントなし or 処理中 は None。
         ただし battle_end は処理中でも割り込み検知する（実況中の試合終了を見逃さないため）。
         """
-        raw = self.classify(ocr_results)
+        raw = self._apply_faint_guard(self.classify(ocr_results), ocr_results)
         curr = self._smooth_communication(raw)
+        if curr == "communication":
+            self._faint_guard = False  # 確定した通信待機中＝代わりの選択は終わっている
         prev = self._prev_phase
         self._prev_phase = curr
         now = self._clock()
