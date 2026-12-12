@@ -70,7 +70,7 @@ from src.output.tts_factory import (
 )
 from src.pokedb.classifier import CATEGORY_ABILITY, CATEGORY_ITEM, CATEGORY_POKEMON, PokeClassifier
 from src.pokedb.forms import form_info
-from src.pokedb.mega_forms import find_mega_form
+from src.pokedb.mega_forms import find_mega_form, megas_for_species
 from src.pokedb.team_preview import (
     TEAM_PREVIEW_FILENAME, apply_team_sets_to_db, format_team_preview_hint, load_team_preview,
     match_info_for_db, opponent_sets_for_match, team_sets_for_match)
@@ -659,7 +659,13 @@ class BattlePhaseClassifier:
     # これらがあると繰り出しアニメーション中にも command_select と誤判定され、
     # 余分な move_used → turn_start サイクルが発生してターン数が多重カウントされる。
     # battle_start は「たたかう」初回出現で確実に検知できるため早期検知は不要。
-    _COMMAND_KW    = {"たたかう", "どうする"}
+    # 「様子を見る」「ログを見る」（2026-12-11追加）: チャンピオンズのコマンド画面の下に
+    # 並ぶボタンで、技を選ぶ画面・相手を見るパネル・交代の画面を開いている間も出たままに
+    # なる。「たたかう」は「ただかう」とよく読み違え、技を選ぶ画面では消えるため、
+    # コマンドをすぐ選ぶとターン開始を取りこぼしていた（実機16-31-25の1回目でT8が欠落）。
+    # 通信待機中の画面にも「様子を見る」は出るが、通信の判定を先に行うので影響しない。
+    # 診断JSONL 19本のリプレイで、増えたターン開始はすべて実際のコマンド画面だった
+    _COMMAND_KW    = {"たたかう", "どうする", "様子を見る", "ログを見る"}
     # 「こうたい」「ポケモンをえらんで」はSV版UIのラベル。Championsでは「交代する」
     # （conf0.99〜1.00で安定検出・診断ログ実測）を使うため追加。
     _SWITCH_KW     = {"こうたい", "ポケモンをえらんで", "交代する"}
@@ -5460,6 +5466,14 @@ class Pipeline:
         self._own_sets_cache = sets
         return sets
 
+    def _own_moves_for(self, name: str) -> set[str]:
+        """自分の型に登録したそのポケモンの技（登録が無ければ空・2026-12-11）。
+        同名ミラー戦で、技からどちらの個体が使ったかを判断するのに使う。"""
+        for e in self._own_team_sets():
+            if e.get("pokemon") == name:
+                return {m for m in e.get("moves") or [] if m}
+        return set()
+
     def _opponent_team_sets(self) -> list[dict]:
         """相手のすがた（選出入力の opponent_sets）。最初に使うときに読んで覚えておく。"""
         cached = getattr(self, "_opponent_sets_cache", None)
@@ -5499,6 +5513,23 @@ class Pipeline:
                 return e
         return None
 
+    def _find_mega_slot(self, name_text: str, before: str = "") -> "FieldPokemon | None":
+        """メガシンカのメッセージ「(相手の)Xは …にメガシンカした!」の X の個体を探す。
+
+        「相手の」が付いていれば相手側、無ければ自分側から探す（2026-12-11）。以前は
+        名前だけで自分側→相手側の順に探していたため、同名ミラー戦（16-24-34: 両方に
+        ライチュウ）で相手のメガシンカを自分の個体に付ける恐れがあった。その側に
+        見つからなければ従来どおり両方から探す（「相手の」の読み違い対策）。
+        """
+        tracker = self._battle_tracker
+        is_opp = any(k in name_text or k in before for k in ("相手", "あいて"))
+        name = re.sub(r"^.*の", "", name_text) or name_text
+        slots = tracker._opponent if is_opp else tracker._player
+        for slot in slots:
+            if tracker._fuzzy_name_match(slot.name, name):
+                return slot
+        return tracker._find_slot(name)
+
     def _update_mega_evolution(self, ocr_results: list[dict],
                                 frame: "np.ndarray | None" = None) -> None:
         """OCR結果から「〜のメガシンカ」メッセージを検出し、該当ポケモンの
@@ -5518,7 +5549,7 @@ class Pipeline:
         m = self._MEGA_EVOLUTION_RE.search(joined)
         if not m:
             return
-        slot = self._battle_tracker._find_slot(m.group(1).strip())
+        slot = self._find_mega_slot(m.group(1).strip(), joined[max(0, m.start() - 6):m.start()])
         if slot and not slot.mega_evolved:
             slot.mega_evolved = True
             # X/Y/Z はメッセージの姿の名前で決める。読めなければ自分の型のメガストーン
@@ -5930,6 +5961,10 @@ class Pipeline:
     # 同じポケモンの気絶をこの秒数以内に重ねて拾ったら1件にまとめる（さいきのいのりで
     # 復活して再び倒れる正当なケースは、少なくとも1ターン以上あとになる）
     _FAINT_ACTION_DEDUP_SEC = 30.0
+    # 同名ミラー戦で、同じターン・同じ技の「相手の」付きの読みが、先に自分の技として
+    # 記録した読みからこの秒数より後なら、同じメッセージの読み直しではなく相手が
+    # 別に使った技とみなす（2026-12-11）。1つのメッセージは2秒ほどで消えるため
+    _MIRROR_REREAD_SEC = 3.0
 
     def _record_action(self, kind: str, side: str | None, pokemon: str,
                        detail: str | None = None, entry: str | None = None,
@@ -6467,11 +6502,21 @@ class Pipeline:
                     log.info("[動けない] %s %s（%s）(t=%.1fs)", side, name, reason, self._now())
                     self._record_action("immobilized", side, name, detail=reason)
 
+    @staticmethod
+    def _mega_abilities(pokemon) -> set[str]:
+        """メガシンカした個体のメガ後の特性の候補（2026-12-11）。姿（X/Y等）が決まって
+        いればその姿の特性、決まっていなければその種族のメガシンカ全部の特性。"""
+        forms = megas_for_species(pokemon.name)
+        if pokemon.mega_form:
+            forms = [e for e in forms if e["mega"] == pokemon.mega_form] or forms
+        return {e["ability"] for e in forms if e.get("ability")}
+
     def _record_ability_popups(self, popup: dict[str, str]) -> None:
         """特性・持ち物の発動表示（_scan_ability_msg の結果）を戦況DBの行動ログに積む
         （2026-12-10）。表示には使い手の名前が無いので、その側の場のポケモンから絞る:
-        特性はその特性を持てる種族が1匹だけなら（持てる種族がいなければ、メガシンカした
-        個体が1匹だけならそれ）、持ち物は場に1匹だけなら使い手にする。
+        特性はその特性を持てる個体が1匹だけなら（メガシンカした個体はメガ後の特性で見る。
+        持てる個体がいなければ、メガ後の特性のデータが無いメガシンカ個体が1匹だけならそれ）、
+        持ち物は場に1匹だけなら使い手にする。
         決められなければ pokemon は空のまま記録する。"""
         classifier = getattr(self, "_classifier", None)
         if classifier is None:
@@ -6482,8 +6527,11 @@ class Pipeline:
             if side is None:
                 continue
             slots = self._battle_tracker._player if side == "自分" else self._battle_tracker._opponent
-            on_field = [p.name for p in slots if p.on_field and not p.fainted]
-            mega_on_field = [p.name for p in slots if p.on_field and not p.fainted and p.mega_evolved]
+            on_field_slots = [p for p in slots if p.on_field and not p.fainted]
+            on_field = [p.name for p in on_field_slots]
+            # メガ後の特性がデータで分からないメガシンカ個体（予備の判定用）
+            mega_on_field = [p.name for p in on_field_slots
+                             if p.mega_evolved and not self._mega_abilities(p)]
             for token in text.split():
                 if len(token) < 3:
                     continue
@@ -6496,10 +6544,13 @@ class Pipeline:
                 if self._seen_recently((kind, side, name), self._POPUP_DEDUP_SEC):
                     continue
                 if kind == "ability":
-                    owners = [n for n in on_field if classifier.can_have_ability(n, name)]
+                    # メガシンカした個体はメガ後の特性で見る（元の特性はもう出ない・2026-12-11）
+                    owners = [p.name for p in on_field_slots
+                              if (name in self._mega_abilities(p) if p.mega_evolved
+                                  else classifier.can_have_ability(p.name, name))]
                     if not owners:
-                        # メガシンカ後の特性はポケモンのデータに無い（実機16-24-34: メガライチュウの
-                        # エレキメイカー）。場にメガシンカした個体が1匹だけならそれを使い手にする
+                        # メガ後の特性のデータが無いメガシンカ個体が場に1匹だけなら、それを
+                        # 使い手にする（2026-12-10の判定を、データが無い姿のための予備として残す）
                         owners = mega_on_field
                 else:
                     owners = on_field
@@ -7123,6 +7174,14 @@ class Pipeline:
                     tentative = True
             else:
                 move_name = move_candidate
+            # 同名ミラー戦: 自分の型に無い技なら相手の個体の技（「相手の」の読み落とし
+            # 対策・2026-12-11）。推定の技は技名自体が怪しいので使わない
+            mirror = self._is_same_name_mirror(pokemon_name)
+            own_moves = self._own_moves_for(pokemon_name) if mirror else set()
+            if mirror and own_moves and not tentative and move_name not in own_moves and not is_opponent:
+                log.info("[技ログ] 同名ミラー: %s は自分の %s の型に無いので相手の技とする",
+                         move_name, pokemon_name)
+                is_opponent, is_player = True, False
             # dense scan 起点ターンが設定されている場合はそれを優先する。
             # 交代演出中の COMMAND 誤検知で game_turn が先行して増えても、
             # 技は dense scan を起動した時点のターン番号に記録される。
@@ -7157,12 +7216,28 @@ class Pipeline:
                     continue  # 場にいる別々の実在ポケモンによる正当な同時使用
                 is_duplicate = True  # 使用者名がロスターと一致しない＝OCR誤読の疑い
                 break
-            if is_duplicate:
-                if is_opponent and self._is_same_name_mirror(pokemon_name):
+            # 同名ミラー戦で、同じターンに両陣営の同名個体が同じ技を使った（2026-12-11・
+            # 実機16-31-25 T9: 自分と相手のオオニューラが両方インファイト）。技ログの
+            # 文字列には陣営が無いため、2回目を同じ技の読み直しとして捨てていた
+            force_new = False
+            if is_duplicate and mirror and (is_opponent or is_player):
+                same = [a for a in getattr(self, "_action_log", [])
+                        if a.get("entry") == entry and a.get("kind") == "move"]
+                this_side = "相手" if is_opponent else "自分"
+                if same and not any(a.get("side") == this_side for a in same):
+                    gap = float(self._now()) - max(a["event_time"] for a in same)
+                    if move_name in own_moves and gap > self._MIRROR_REREAD_SEC:
+                        log.info("[技ログ] 同名ミラー: 同じターンの%sの %s を別の技として記録（前の読みから%.1f秒）",
+                                 this_side, entry, gap)
+                        force_new = True
+            if is_duplicate and not force_new:
+                if is_opponent and mirror:
                     # 同名ミラー戦: 先に「相手の」が読めずに登録した同じ技を、後から読めた
-                    # 「相手の」付きの読みで相手側に直す（2026-12-10）
-                    for a in getattr(self, "_action_log", []):
-                        if a.get("entry") == entry and a.get("side") != "相手":
+                    # 「相手の」付きの読みで相手側に直す（2026-12-10）。上の force_new で
+                    # 別の技と判断したもの・相手側に記録済みのものは直さない
+                    same = [a for a in getattr(self, "_action_log", []) if a.get("entry") == entry]
+                    if not any(a.get("side") == "相手" for a in same):
+                        for a in same:
                             log.info("[技ログ] 「相手の」付きの再読で陣営を修正: %s（%s → 相手）",
                                      entry, a.get("side"))
                             a["side"] = "相手"
@@ -7190,7 +7265,7 @@ class Pipeline:
                     log.info("[技ログ] 同ターンに技を記録済みのため推定の技を追加しない: %s（記録済み: %s）",
                              entry, same_turn_moves[-1])
                     return False
-            if entry not in self._move_log[-3:]:
+            if force_new or entry not in self._move_log[-3:]:
                 self._move_log.append(entry)
                 if len(self._move_log) > self._MAX_MOVE_LOG:
                     self._move_log.pop(0)

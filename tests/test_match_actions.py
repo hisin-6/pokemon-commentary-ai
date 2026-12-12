@@ -561,6 +561,42 @@ class TestAbilityItemPopups:
         p._record_ability_popups({"opp": "エレキメイカー"})
         assert [(a["side"], a["pokemon"]) for a in p._action_log] == [("相手", "ライチュウ")]
 
+    def test_mega_ability_uses_mega_form_ability(self, tmp_path):
+        """メガシンカした個体はメガ後の特性で見る（2026-12-11）。元の特性（ひらいしん）は
+        もう出ないので、メガライチュウYがいても「ひらいしん」の使い手にはしない。"""
+        p = self._p(tmp_path)
+        p._battle_tracker._player = [
+            FieldPokemon(name="ライチュウ", on_field=True, mega_evolved=True, mega_form="メガライチュウY"),
+            FieldPokemon(name="ゴリランダー", on_field=True)]
+        p._classifier = _classifier(abilities=("ノーガード", "ひらいしん"),
+                                    ability_owners={"ライチュウ": ("ひらいしん",)})
+        p._record_ability_popups({"player": "ノーガード"})
+        p._record_ability_popups({"player": "ひらいしん"})
+        assert [(a["detail"], a["pokemon"]) for a in p._action_log] == [
+            ("ノーガード", "ライチュウ"), ("ひらいしん", None)]
+
+    def test_mega_ability_beats_other_base_ability_owner(self, tmp_path):
+        """メガ後の特性が姿のデータから分かれば、場のもう1匹がいても使い手に決まる。"""
+        p = self._p(tmp_path)
+        p._battle_tracker._opponent = [
+            FieldPokemon(name="ライチュウ", on_field=True, mega_evolved=True, mega_form="メガライチュウX"),
+            FieldPokemon(name="レジエレキ", on_field=True)]
+        p._classifier = _classifier(abilities=("エレキメイカー",), ability_owners={})
+        p._record_ability_popups({"opp": "エレキメイカー"})
+        assert [(a["side"], a["pokemon"]) for a in p._action_log] == [("相手", "ライチュウ")]
+
+    def test_mega_message_in_mirror_marks_opponent(self, tmp_path):
+        """同名ミラー戦で「相手のライチュウは…メガシンカした」は相手の個体に付ける
+        （2026-12-11・16-24-34は両方にライチュウ）。"""
+        p = self._p(tmp_path)
+        own = FieldPokemon(name="ライチュウ", on_field=True)
+        opp = FieldPokemon(name="ライチュウ", on_field=True)
+        p._battle_tracker._player = [own]
+        p._battle_tracker._opponent = [opp]
+        assert p._find_mega_slot("あいて相手のライチュウ") is opp
+        assert p._find_mega_slot("ライチュウ", before="相手の") is opp
+        assert p._find_mega_slot("ライチュウ") is own
+
     def test_unknown_owner_does_not_add_inferred_sendout(self, tmp_path):
         p = self._p(tmp_path)
         p._record_ability_popups({"player": "たべのこし"})

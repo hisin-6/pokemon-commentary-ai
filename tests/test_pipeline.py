@@ -1434,6 +1434,18 @@ class TestBattlePhaseClassifier:
     def test_dousuru_is_command_select(self):
         assert self.clf.classify(self._ocr_list("どうする")) == "command_select"
 
+    def test_move_select_screen_without_tatakau_is_command_select(self):
+        """技を選ぶ画面（「たたかう」が消えていて「こうかあり」も読み違えた）でも、下の
+        「様子を見る」でコマンド画面と判定する（2026-12-11・実機16-31-25のT8欠落）。"""
+        frame = self._ocr_list("command", "45", "様子を見る", "06:14", "オオニューラ",
+                               "フェイタルクロー", "うかあり")
+        assert self.clf.classify(frame) == "command_select"
+        assert self.clf.classify(self._ocr_list("ログを見る", "ただかう")) == "command_select"
+
+    def test_communication_with_yousu_is_still_communication(self):
+        """通信待機中の画面にも「様子を見る」が出るが、通信の判定が優先される。"""
+        assert self.clf.classify(self._ocr_list("通信待機中", "様子を見る")) == "communication"
+
     def test_batsugun_is_animation(self):
         assert self.clf.classify(self._ocr_list("バツグンだ")) == "animation"
 
@@ -2753,6 +2765,66 @@ class TestTryRegisterRosterFallback:
                       ("あいて", "相手の", "オオニューラの", "ダストシュート!")):
             Pipeline._update_move_log(self.runner, [_ocr(t, y_center=800.0) for t in texts],
                                       is_main_ocr=True)
+        assert self._sides() == [("ダストシュート", "相手")]
+
+    def _read(self, t, *texts):
+        self.runner._now = lambda: t
+        Pipeline._update_move_log(self.runner, [_ocr(x, y_center=800.0) for x in texts],
+                                  is_main_ocr=True)
+
+    def _own_set(self, *moves):
+        self.runner._own_sets_cache = [{"pokemon": "オオニューラ", "moves": list(moves)}]
+
+    def test_mirror_both_sides_same_move_same_turn(self):
+        """同じターンに自分と相手のオオニューラが両方同じ技を使ったら2件に分ける
+        （2026-12-11・実機16-31-25 T9のインファイト。以前は2回目を読み直しとして捨て、
+        1回目の自分の技まで相手側に書き換えていた）。"""
+        self._setup_mirror()
+        self._own_set("フェイタルクロー", "ダストシュート")
+        self._read(10.0, "オオニューラの", "ダストシュート!")
+        self._read(11.0, "オオニューラの", "ダストシュート!")  # 同じメッセージの読み直し
+        self._read(20.0, "あいて", "相手の", "オオニューラの", "ダストシュート!")
+        self._read(21.0, "あいて", "相手の", "オオニューラの", "ダストシュート!")  # 読み直し
+        assert self._sides() == [("ダストシュート", "自分"), ("ダストシュート", "相手")]
+        assert self.runner._move_log == ["T0:オオニューラのダストシュート"] * 2
+
+    def test_mirror_opponent_first_then_own_same_move(self):
+        """逆順（相手が先・自分が後）も2件に分ける。"""
+        self._setup_mirror()
+        self._own_set("フェイタルクロー", "ダストシュート")
+        self._read(10.0, "あいて", "相手の", "オオニューラの", "ダストシュート!")
+        self._read(20.0, "オオニューラの", "ダストシュート!")
+        assert self._sides() == [("ダストシュート", "相手"), ("ダストシュート", "自分")]
+
+    def test_mirror_quick_prefixed_reread_still_fixes_side(self):
+        """自分の型にある技でも、すぐ後の「相手の」付きの読みは同じメッセージの読み直し
+        として相手側に直す（2026-12-10の動作を保つ）。"""
+        self._setup_mirror()
+        self._own_set("フェイタルクロー", "ダストシュート")
+        self._read(10.0, "オオニューラの", "ダストシュート!")
+        self._read(11.5, "あいて", "相手の", "オオニューラの", "ダストシュート!")
+        assert self._sides() == [("ダストシュート", "相手")]
+
+    def test_mirror_late_prefixed_read_of_move_not_in_own_set(self):
+        """自分の型に無い技は、時間が空いても2件に分けない（最初から相手の技）。"""
+        self._setup_mirror()
+        self._own_set("フェイタルクロー")
+        self._read(10.0, "オオニューラの", "ダストシュート!")
+        self._read(20.0, "あいて", "相手の", "オオニューラの", "ダストシュート!")
+        assert self._sides() == [("ダストシュート", "相手")]
+
+    def test_mirror_move_not_in_own_set_is_opponent(self):
+        """「相手の」が読めなくても、自分の型に無い技なら相手の技とする。"""
+        self._setup_mirror()
+        self._own_set("フェイタルクロー")
+        self._read(10.0, "オオニューラの", "ダストシュート!")
+        assert self._sides() == [("ダストシュート", "相手")]
+
+    def test_mirror_without_own_set_keeps_prefix_rule(self):
+        """自分の型が未登録なら、従来どおり「相手の」の有無で決める。"""
+        self._setup_mirror()
+        self._read(10.0, "オオニューラの", "ダストシュート!")
+        self._read(20.0, "あいて", "相手の", "オオニューラの", "ダストシュート!")
         assert self._sides() == [("ダストシュート", "相手")]
 
     def _set_scored_classifier(self, results, learnable):
