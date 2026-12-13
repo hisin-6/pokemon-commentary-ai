@@ -2496,6 +2496,9 @@ class BattleStateTracker:
             m = self._HP_RE.match(p.hp)
             if m and int(m.group(2)) > 0:
                 pct = int(m.group(1)) / int(m.group(2)) * 100
+                # 2026-12-13: 実数（77/172）のままだとLLMが割合を読み違え、HP45%を
+                # 「瀕死」と誇張した（16-56-13の4分19秒）。割合を添えて渡す
+                s += f"({pct:.0f}%)"
                 if pct <= 25:
                     s += "★ピンチ"
             elif p.hp.endswith("%"):

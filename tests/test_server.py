@@ -186,6 +186,25 @@ class TestBuildVisionPrompt:
         prompt = _build_vision_prompt(self._context("battle_end"), [], self._battle_state())
         assert "勝敗に触れること" not in prompt
 
+    def test_battle_end_names_final_faints(self):
+        """試合終了直前の気絶を統合したbattle_end（2026-12-13）: faint_focusの
+        名前に必ず触れるよう指示する（16-56-13で名前が抜け落ちた）。"""
+        prompt = _build_vision_prompt(
+            self._context("battle_end", battle_result="勝ち",
+                          faint_focus="相手のバクフーンと相手のフシギバナ"),
+            [], self._battle_state())
+        assert "直前に「相手のバクフーンと相手のフシギバナ」が倒れて決着した" in prompt
+        assert "名前に必ず触れること" in prompt
+
+    def test_battle_end_without_faint_focus_has_no_name_rule(self):
+        prompt = _build_vision_prompt(self._context("battle_end"), [], self._battle_state())
+        assert "名前に必ず触れること" not in prompt
+
+    def test_hinshi_term_rule(self):
+        """「瀕死」は倒れた状態だけに使う（2026-12-13・HP45%を瀕死と誇張した）。"""
+        prompt = _build_vision_prompt(self._context("move_used"), [], self._battle_state())
+        assert "「瀕死（ひんし）」はポケモン対戦では倒れた状態を指す用語" in prompt
+
     def test_switch_focus_overrides_event_hint(self):
         """交代ヒント（2026-08-15）: switchイベントは交代選択画面で発火するため、
         実際に繰り出されたポケモンをevent_hintで直接指示する。

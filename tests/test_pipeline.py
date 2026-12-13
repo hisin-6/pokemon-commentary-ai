@@ -4838,6 +4838,12 @@ class TestAssignHpFromOcr:
         self.tracker.assign_hp_from_ocr(self._p("7/201"), [])
         assert "HP:7/201" in self.tracker._format_pokemon(self.p)
 
+    def test_numeric_hp_shows_percentage(self):
+        """数値HPには割合を添える（2026-12-13: 77/172を「瀕死」と誇張した対策）。"""
+        self.tracker.assign_hp_from_ocr(self._p("100/201"), [])
+        self.tracker.assign_hp_from_ocr(self._p("100/201"), [])
+        assert "HP:100/201(50%)" in self.tracker._format_pokemon(self.p)
+
     def test_held_px_value_does_not_mask_numeric(self):
         """アナライザーが保持値を返し続けても hp_px_turn は再スタンプされず、
         数値HPが表示に勝ち続ける（実機 07-00-19: T6で7/201→T7で47%(px)に
