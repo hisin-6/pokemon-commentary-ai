@@ -5198,3 +5198,78 @@ class TestBedrockTruncatedCommentary:
         """句読点が無くても上限で止まっていなければそのまま使う（「〜に当たった」等の言い切り）。"""
         (text, _), n = self._call(monkeypatch, [self._resp("インファイトはオオニューラに当たった", 245)])
         assert (text, n) == ("インファイトはオオニューラに当たった", 1)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 気絶の実況を「たおれた」メッセージの時点で出し、試合終了直前の気絶はまとめる（2026-12-13）
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestDispatchMessageFaints:
+    """実機 2026-12-09 16-56-13: ムクホークは3分53秒に倒れたのに、気絶の実況は
+    次の move_used の4分19秒まで出なかった（move_single は _process_event を通らない）。"""
+
+    def setup_method(self):
+        self.pipe = Pipeline.__new__(Pipeline)
+        self.pipe._ec2_url = "http://x"
+        self.pipe._battle_active = True
+        self.pipe._announced_faints = set()
+        self.pipe._battle_tracker = MagicMock()
+        self.pipe._battle_tracker.fainted_names.return_value = (set(), {"ムクホーク"})
+        self.pipe._battle_tracker.to_context.return_value = {}
+        self.pipe._classifier = None
+        self.pipe._dispatch_faint_inferred = MagicMock()
+
+    def test_dispatches_immediately_and_only_once(self):
+        self.pipe._dispatch_message_faints([], None)
+        args = self.pipe._dispatch_faint_inferred.call_args.args
+        assert args[0] == [("opponent", "ムクホーク")]
+        assert ("opponent", "ムクホーク") in self.pipe._announced_faints
+        # 同じメッセージを次のフレームでも読んだ → もう出さない
+        self.pipe._dispatch_message_faints([], None)
+        assert self.pipe._dispatch_faint_inferred.call_count == 1
+
+    def test_already_announced_is_not_dispatched(self):
+        self.pipe._announced_faints = {("opponent", "ムクホーク")}
+        self.pipe._dispatch_message_faints([], None)
+        self.pipe._dispatch_faint_inferred.assert_not_called()
+
+    def test_flushes_pending_faint_first(self):
+        """保留中の通常faintがあれば先に出して時系列を保つ。"""
+        order = []
+        self.pipe._pending_faint_state = {"x": 1}
+        self.pipe._flush_pending_faint = MagicMock(side_effect=lambda: order.append("flush"))
+        self.pipe._dispatch_faint_inferred.side_effect = lambda *a, **k: order.append("dispatch")
+        self.pipe._dispatch_message_faints([], None)
+        assert order == ["flush", "dispatch"]
+
+
+class TestMergeFinalFaintsIntoBattleEnd:
+    """実機 2026-12-09 16-56-13 の6分08秒: 気絶と試合終了が続けて「勝った！」を2回言った。"""
+
+    @staticmethod
+    def _ev(event_type, t, focus=None):
+        return {"event_type": event_type, "event_time": t,
+                "game_state": {"faint_focus": focus} if focus else {}, "render_context": {}}
+
+    def test_final_faints_merged(self):
+        evs = [self._ev("move_single", 351.8), self._ev("faint", 359.1, "相手のバクフーン"),
+               self._ev("faint", 363.2, "相手のフシギバナ"), self._ev("battle_end", 368.3)]
+        assert Pipeline._merge_final_faints_into_battle_end(evs) == {1, 2}
+        assert evs[3]["game_state"]["faint_focus"] == "相手のバクフーンと相手のフシギバナ"
+        assert evs[3]["render_context"]["faint_focus"] == "相手のバクフーンと相手のフシギバナ"
+
+    def test_existing_focus_kept_without_duplicates(self):
+        end = self._ev("battle_end", 368.3, "相手のフシギバナ")
+        evs = [self._ev("faint", 363.2, "相手のフシギバナ"), end]
+        assert Pipeline._merge_final_faints_into_battle_end(evs) == {0}
+        assert end["game_state"]["faint_focus"] == "相手のフシギバナ"
+
+    def test_not_merged_when_far_or_interrupted_or_unknown(self):
+        evs = [self._ev("faint", 340.0, "相手のバクフーン"), self._ev("battle_end", 368.3)]
+        assert Pipeline._merge_final_faints_into_battle_end(evs) == set()  # 15秒より前
+        evs = [self._ev("faint", 360.0, "相手のバクフーン"), self._ev("move_single", 363.0),
+               self._ev("battle_end", 368.3)]
+        assert Pipeline._merge_final_faints_into_battle_end(evs) == set()  # 間に技の実況
+        evs = [self._ev("faint", 363.0), self._ev("battle_end", 368.3)]
+        assert Pipeline._merge_final_faints_into_battle_end(evs) == set()  # 誰か分からない
+        assert "faint_focus" not in evs[1]["game_state"]

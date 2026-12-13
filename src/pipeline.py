@@ -3871,12 +3871,16 @@ class Pipeline:
                             if self._battle_active:
                                 self._record_ability_popups(ability)
                         # メッセージボックス解析（左下ROI・気絶/交代の補完）
+                        _faint_msg_seen = False
                         for ev in self._msg_parser.parse(ocr_results):
                             log.info(
                                 "[メッセージ] %s: %s / 「%s」",
                                 ev["type"], ev["pokemon"], ev["raw"],
                             )
                             self._handle_message_event(ev)
+                            _faint_msg_seen |= ev["type"] in ("faint", "opponent_faint")
+                        if _faint_msg_seen:
+                            self._dispatch_message_faints(ocr_results, frame)
                     else:
                         # バトル開始前: 全OCRテキストから「をくりだした」を検出してキャッシュ
                         # ROIフィルタなし（開始演出では通常のメッセージボックス外に表示される可能性あり）
@@ -5235,6 +5239,57 @@ class Pipeline:
                 return True
         return False
 
+    # 試合終了の直前この秒数以内の気絶は、試合終了の実況にまとめる
+    _FINAL_FAINT_MERGE_SEC = 15.0
+
+    @classmethod
+    def _merge_final_faints_into_battle_end(cls, events: list[dict]) -> set[int]:
+        """試合終了（battle_end）の直前に続く気絶（faint）を試合終了の実況にまとめる（2026-12-13）。
+
+        最後の1匹が倒れると数秒で試合終了になり、気絶と試合終了の実況が続けて
+        「勝った！」を2回言っていた（実機 2026-12-09 16-56-13 の6分08秒）。
+        battle_end の直前で、間に他の種類のイベントを挟まずに続く faint のうち、
+        倒れたポケモンが分かっている（faint_focus がある）ものを試合終了の
+        faint_focus に移し、その faint の index を返す（呼び出し側で実況生成を飛ばす）。
+        faint_focus はどのイベントでも「倒れたことが確定したポケモン」としてプロンプトに
+        入るので、試合終了の実況で最後に倒れたポケモンの名前を出せる。"""
+        merged: set[int] = set()
+        for end_i, end_ev in enumerate(events):
+            if end_ev.get("event_type") != "battle_end":
+                continue
+            focuses: list[str] = []
+            j = end_i - 1
+            while j >= 0:
+                ev = events[j]
+                if ev.get("event_type") != "faint":
+                    break
+                if end_ev["event_time"] - ev["event_time"] > cls._FINAL_FAINT_MERGE_SEC:
+                    break
+                focus = (ev.get("game_state") or {}).get("faint_focus")
+                if not focus:
+                    break
+                merged.add(j)
+                focuses.insert(0, focus)
+                j -= 1
+            if not focuses:
+                continue
+            existing = (end_ev.get("game_state") or {}).get("faint_focus")
+            if existing:
+                focuses.append(existing)
+            parts: list[str] = []
+            for f in focuses:
+                for part in f.split("と"):
+                    if part and part not in parts:
+                        parts.append(part)
+            combined = "と".join(parts)
+            end_ev["game_state"] = dict(end_ev.get("game_state") or {})
+            end_ev["game_state"]["faint_focus"] = combined
+            if end_ev.get("render_context") is not None:
+                end_ev["render_context"]["faint_focus"] = combined
+            log.info("[最後の気絶を試合終了に統合] t=%.1fs faint_focus=%s",
+                     end_ev["event_time"], combined)
+        return merged
+
     def _generate_posthoc_commentary(self) -> None:
         """動画モードの後付け実況生成（ADR-009追記）。
 
@@ -5285,6 +5340,7 @@ class Pipeline:
         # 2026-08-23_22-15-43で最大67秒差を確認）、両者が連携していないと後から来た
         # faintイベントが「初耳」の体で同じ気絶をもう一度報告してしまう。
         already_narrated_deaths: set[str] = set()
+        final_faints_merged = self._merge_final_faints_into_battle_end(self._pending_render_events)
         for i, ev in enumerate(self._pending_render_events):
             # 技の対象ヒント（2026-08-15）: 技の直後の観測から対象を逆引きして注入
             if ev["event_type"] == "move_single":
@@ -5477,6 +5533,10 @@ class Pipeline:
             # --record-only（2026-12-09）: DBに記録したら実況生成には進まない
             # （getattr: テストが部分構築のPipelineでこのメソッドを呼ぶため）
             if getattr(self, "_record_only", False):
+                continue
+            if i in final_faints_merged:
+                log.info("[最後の気絶を試合終了に統合] t=%.1fs %s は試合終了の実況で伝えるため実況生成をスキップ",
+                         ev["event_time"], (ev.get("game_state") or {}).get("faint_focus"))
                 continue
             if self._is_redundant_move_used(self._pending_render_events, i):
                 log.info("[move_used重複スキップ] t=%.1fs 同じターンの技の実況が直前にあり、"
@@ -6994,6 +7054,40 @@ class Pipeline:
             return []
         return ([("player", n) for n in sorted(curr_fainted[0] - announced_player)]
                 + [("opponent", n) for n in sorted(curr_fainted[1] - announced_opponent)])
+
+    def _dispatch_message_faints(self, ocr_results: list[dict],
+                                 frame: "np.ndarray | None") -> None:
+        """「たおれた」メッセージで気絶が確定したその場で、気絶の実況を出す（2026-12-13）。
+
+        従来はメッセージで確定した気絶を、次に _process_event を通るイベント（move_used・
+        turn_start 等）の処理中に _track_new_faints で拾って合成していた。move_single は
+        _process_event を通らないので、気絶から次のターンの move_used まで実況が遅れた
+        （実機 2026-12-09 16-56-13: ムクホークは3分53秒に倒れたのに、気絶の実況は
+        フシギバナが出てきた4分19秒。最後の2匹は試合終了の6分08秒にまとめて出て、
+        試合終了の実況と同じ「勝った！」を2回言った）。
+        二重実況の防止は _process_event 経由の合成と同じ（_announced_faints に登録・
+        _dispatch_faint_inferred の通常faint近接抑制・後付け生成の faint重複スキップ）。"""
+        if not hasattr(self, "_ec2_url") or not self._battle_active:
+            return
+        curr = self._battle_tracker.fainted_names()
+        new = self._track_new_faints(curr, curr, "faint_message")
+        if not new:
+            return
+        self._announced_faints.update(new)
+        # 時系列を保つ: 保留中の faint / battle_start があれば先に出す（move_single と同じ）
+        if getattr(self, "_pending_faint_state", None) is not None:
+            log.info("[faintフラッシュ] 気絶メッセージ検知 → 先に保留faintを送信（時系列維持）")
+            self._flush_pending_faint()
+        game_state = _build_game_state(
+            ocr_results, BattleState(), "faint", BattleState(),
+            self._classifier, ability_msg=getattr(self, "_last_ability_msg", {}))
+        battle_context = self._battle_tracker.to_context()
+        if getattr(self, "_team_preview_hint", ""):
+            battle_context["team_preview_hint"] = self._team_preview_hint
+        if getattr(self, "_pending_battle_start_time", None) is not None:
+            self._flush_pending_battle_start(battle_context)
+        log.info("[気絶メッセージ] たおれたメッセージで確定した気絶をその場で実況: %s", new)
+        self._dispatch_faint_inferred(new, frame, game_state, battle_context, "faint_message")
 
     def _dispatch_faint_inferred(
         self,
