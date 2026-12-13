@@ -1379,6 +1379,7 @@ class FieldPokemon:
     slot_index: int | None = None                 # 画面スロット番号: 0=左(x<960), 1=右(x>=960)
     mega_evolved: bool = False                    # メガシンカ済みか（戦況推論強化・2026-08-04）
     mega_form: str = ""                           # メガシンカ後の姿の名前（メガリザードンX 等・決められなければ空・2026-12-10）
+    max_hp_votes: dict[int, int] = field(default_factory=dict)  # 「X/Y」の分母Yの観測回数（最大HPの多数決・2026-12-13）
 
 
 class BattleStateTracker:
@@ -1572,6 +1573,38 @@ class BattleStateTracker:
             for s in sorted_on[self.MAX_ON_FIELD:]:
                 s.on_field = False
 
+    # 最大HP（「X/Y」のY）を決めるのに必要な最少の観測回数
+    _MAX_HP_MIN_VOTES = 2
+
+    def _fix_hp_denominator(self, slot: FieldPokemon, hp: str) -> str | None:
+        """「現在HP/最大HP」形式の読みの分母（最大HP）を、そのポケモンでこれまで
+        いちばん多く読めた分母にそろえる。書き込むべきHP文字列を返し、
+        捨てるべき読みならNoneを返す（%形式などX/Y以外はそのまま返す）。
+
+        最大HPは試合中に変わらないのに、分母は分子よりOCRで読み違えやすい
+        （実機 2026-12-09 16-56-13: ボーマンダの「137/172」を「137/472」と
+        2回続けて読み、約75秒間HP29%と扱われて「ほぼ瀕死」と誤実況した）。
+        多数決なので、もし最初に読み違えた分母が先に票を集めても、
+        正しい分母の票が上回れば自動で切り替わる。
+        - 分母が多数決の値と違い、分子が多数決の値以下 → 分母を直して使う
+        - 分子が多数決の値を超える → 分子か分母のどちらかが読み違いなので捨てる
+        """
+        m = re.fullmatch(r'(\d+)/(\d+)', hp)
+        if not m:
+            return hp
+        cur, denom = int(m.group(1)), int(m.group(2))
+        votes = slot.max_hp_votes
+        votes[denom] = votes.get(denom, 0) + 1
+        best, best_cnt = max(votes.items(), key=lambda kv: kv[1])
+        if best_cnt < self._MAX_HP_MIN_VOTES or denom == best:
+            return hp
+        if cur > best:
+            log.info("[数値HP] %s の読み %s を捨てた（最大HP%dを超える）", slot.name, hp, best)
+            return None
+        fixed = f"{cur}/{best}"
+        log.info("[数値HP] %s の読み %s → %s（最大HPを%dにそろえた）", slot.name, hp, fixed, best)
+        return fixed
+
     def _assign_hp_to_on_field(self, slots: list[FieldPokemon], hp_list: list[str]) -> None:
         """on_field のポケモンに HP 値をインデックス順に割り当てる。
         HP=0での即気絶はしない（誤分類で無実のポケモンが気絶扱いになるのを防ぐ）。
@@ -1580,7 +1613,9 @@ class BattleStateTracker:
         on_field = [s for s in slots if s.on_field]
         for i, hp in enumerate(hp_list):
             if i < len(on_field):
-                on_field[i].hp = hp
+                fixed = self._fix_hp_denominator(on_field[i], hp)
+                if fixed:
+                    on_field[i].hp = fixed
 
     def _assign_hp_to_on_field_smart(
         self,
@@ -1608,7 +1643,9 @@ class BattleStateTracker:
                 for slot in on_field:
                     if id(slot) not in matched:
                         if self._fuzzy_name_match(slot.name, name):
-                            slot.hp = hp
+                            fixed = self._fix_hp_denominator(slot, hp)
+                            if fixed:
+                                slot.hp = fixed
                             matched.add(id(slot))
                             break
         else:
@@ -1622,7 +1659,9 @@ class BattleStateTracker:
                 return
             for i, hp in enumerate(hp_list):
                 if i < len(on_field):
-                    on_field[i].hp = hp
+                    fixed = self._fix_hp_denominator(on_field[i], hp)
+                    if fixed:
+                        on_field[i].hp = fixed
 
     def assign_slots_from_ocr(
         self,
@@ -1853,8 +1892,10 @@ class BattleStateTracker:
             if slot.slot_index is not None:
                 i = slot.slot_index
                 if i < len(effective) and effective[i]:
-                    slot.hp = effective[i]
-                    slot.hp_turn = self.turn
+                    fixed = self._fix_hp_denominator(slot, effective[i])
+                    if fixed:
+                        slot.hp = fixed
+                        slot.hp_turn = self.turn
                     assigned_slots.add(i)
 
         # パス2: slot_index 未設定のポケモンは「1対1で曖昧さがない場合のみ」割り当てる。
@@ -1863,8 +1904,10 @@ class BattleStateTracker:
         remaining_hp = [hp for i, hp in enumerate(effective) if i not in assigned_slots and hp]
         unassigned = [s for s in on_field if s.slot_index is None]
         if len(unassigned) == 1 and len(remaining_hp) == 1:
-            unassigned[0].hp = remaining_hp[0]
-            unassigned[0].hp_turn = self.turn
+            fixed = self._fix_hp_denominator(unassigned[0], remaining_hp[0])
+            if fixed:
+                unassigned[0].hp = fixed
+                unassigned[0].hp_turn = self.turn
 
     # ── メイン更新 ───────────────────────────────────────────────────────────
 

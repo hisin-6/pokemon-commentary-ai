@@ -16,6 +16,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RECORD_ONLY_DIR = Path("renders/_record_only")   # --record-only の出力先（プロジェクトからの相対）
 RENDERS_DIR = Path("renders")
+SOURCE_DIR = Path("src")                         # スキャンの処理が入っているフォルダ
 SITUATION_DB = Path("data/battle_situations.sqlite")
 SCAN_CACHE_NAME = "scan_cache.json"               # Pipeline.SCAN_CACHE_NAME と同じ
 TEAM_PREVIEW_NAME = "team_preview.json"           # src.pokedb.team_preview と同じ
@@ -83,6 +84,7 @@ class MatchStatus:
     video: Path
     recorded: bool = False          # 戦況DBに試合がある
     scanned: bool = False           # scan_cache.json がある（--from-scan できる）
+    scan_stale: bool = False        # scan_cache.json が src/ のコードより古い（2026-12-13）
     outcome: str | None = None
     preview_dir: Path | None = None  # team_preview.json があるフォルダ
     build_name: str | None = None
@@ -95,10 +97,20 @@ class MatchStatus:
     @property
     def record_label(self) -> str:
         if self.recorded and self.scanned:
-            return "済"
+            return "済（スキャンが古い）" if self.scan_stale else "済"
         if self.recorded:
             return "済（要再スキャン）"  # スキャン結果が無いので --from-scan はできない
         return "未"
+
+    @property
+    def render_mode(self) -> str:
+        """動画化ボタンを押したときの動き（2026-12-13）。
+        scan_first: スキャン結果が無い → DB記録（スキャン）→パス1を続けて行う
+        stale:      スキャン結果がコードより古い → スキャンし直すか選ばせる
+        ready:      そのまま --from-scan でパス1"""
+        if not self.scanned:
+            return "scan_first"
+        return "stale" if self.scan_stale else "ready"
 
     @property
     def preview_label(self) -> str:
@@ -154,9 +166,34 @@ def find_render_dir(stem: str, root: Path = PROJECT_ROOT) -> Path:
     return root / RENDERS_DIR / stem
 
 
+def newest_source_mtime(root: Path = PROJECT_ROOT) -> float | None:
+    """src/ の中のPythonファイルでいちばん新しい更新時刻。無ければNone。"""
+    times = [p.stat().st_mtime for p in (root / SOURCE_DIR).rglob("*.py")
+             if "__pycache__" not in p.parts]
+    return max(times) if times else None
+
+
+def is_scan_stale(scan_cache: Path, source_mtime: float | None) -> bool:
+    """スキャン結果が、スキャンの後に直したコードより古いか（2026-12-13）。
+    --from-scan は動画を読み直さないので、HPやターンの読み方を直しても
+    スキャンし直さない限り結果に出ない（16-56-13で実際にハマった）。"""
+    if source_mtime is None or not scan_cache.exists():
+        return False
+    return scan_cache.stat().st_mtime < source_mtime
+
+
+def render_button_label(statuses: list[MatchStatus]) -> str:
+    """選んだ試合に合わせた動画化ボタンの名前。1試合を選んだときだけ変える。"""
+    if len(statuses) != 1:
+        return "動画化（パス1）"
+    return {"scan_first": "動画化（スキャンから）",
+            "stale": "動画化（要再スキャン）"}.get(statuses[0].render_mode, "動画化（パス1）")
+
+
 def collect_status(videos: list[Path], db_matches: dict[str, dict],
                    root: Path = PROJECT_ROOT) -> list[MatchStatus]:
     out = []
+    source_mtime = newest_source_mtime(root)
     for video in videos:
         stem = video.stem
         record_dir = root / RECORD_ONLY_DIR / stem
@@ -165,6 +202,7 @@ def collect_status(videos: list[Path], db_matches: dict[str, dict],
         manual = _read_json(record_dir / MATCH_INFO_NAME)
         status = MatchStatus(stem=stem, video=video, recorded=bool(row),
                              scanned=(record_dir / SCAN_CACHE_NAME).exists(),
+                             scan_stale=is_scan_stale(record_dir / SCAN_CACHE_NAME, source_mtime),
                              outcome=row.get("outcome"),
                              build_name=row.get("build_name") or manual.get("build_name"),
                              regulation=row.get("regulation") or manual.get("regulation"),

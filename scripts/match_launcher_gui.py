@@ -6,7 +6,8 @@
 
 - 一覧: 動画フォルダの動画を新しい順に表示し、試合ごとの進み具合を出す
     DB記録: 済＝戦況DBに記録済み（--from-scan で動画化できる）／済（要再スキャン）＝
-            スキャン結果（scan_cache.json）が無い古い記録
+            スキャン結果（scan_cache.json）が無い古い記録／済（スキャンが古い）＝
+            スキャンの後に src/ のコードを直した（読み方の修正はスキャンし直さないと出ない）
     構築: 構築名 / レギュレーション（ランチャーで入力）
     レート: 試合前→試合後（増減）。録画の最後の結果画面から読み取る
     選出: 選出前の6匹（team_preview.json）を入力したか
@@ -16,7 +17,11 @@
 - レート読み取り: 選んだ試合の録画の最後だけを読んでレートを入れる（1本1分ほど・GPUは使わない）
 - 選出入力: 選んだ試合で team_preview_gui.py を開く
 - 試合の中身: 選んだ試合の戦況DBの記録（まとめ・ターンごとの行動・技の結果）を見る。一覧の行をダブルクリックでも開く
-- 動画化（パス1）: 選んだ試合を --from-scan で実況生成する（スキャンは省略）
+- 動画化: 選んだ試合の状態でボタンの名前と動きが変わる（2026-12-13）
+    動画化（パス1）＝スキャン済み → --from-scan で実況生成する（スキャンは省略）
+    動画化（スキャンから）＝スキャン結果が無い → DB記録→パス1を続けて予約する
+    動画化（要再スキャン）＝スキャンがコードより古い → スキャンし直すか、そのまま作るか選ぶ
+    （DB記録が失敗したら、続けて予約したパス1は動かさない）
 - 止める: 実行中の処理を子プロセスごと止め、待ち行列も空にする
 - 設定（動画フォルダ・EC2のURL・音声合成エンジン）はユーザーのホームの
   .aituber_match_launcher.json に保存する（リポジトリには置かない）
@@ -52,7 +57,8 @@ class MatchLauncherApp:
         root.geometry("1100x720")
         self.settings = core.load_settings()
         self.statuses: dict[str, core.MatchStatus] = {}
-        self.jobs: list[tuple[str, list[str]]] = []   # 待ち行列 (表示名, コマンド)
+        # 待ち行列 (表示名, コマンド, 直前の処理が成功したときだけ動かすか)
+        self.jobs: list[tuple[str, list[str], bool]] = []
         self.proc: subprocess.Popen | None = None
         self.current_job: str | None = None
         self.job_started = 0.0
@@ -109,6 +115,7 @@ class MatchLauncherApp:
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="left", fill="y")
         self.tree.bind("<Double-1>", lambda _e: self._show_detail())
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_render_button())
 
     def _build_buttons(self) -> None:
         row = ttk.Frame(self.root, padding=(8, 0))
@@ -119,7 +126,9 @@ class MatchLauncherApp:
         ttk.Button(row, text="選出入力", command=self._open_preview).pack(side="left")
         ttk.Button(row, text="試合の中身", command=self._show_detail).pack(side="left", padx=(4, 0))
         ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=6)
-        ttk.Button(row, text="動画化（パス1）", command=self._render_selected).pack(side="left")
+        self.render_btn_var = tk.StringVar(value="動画化（パス1）")
+        ttk.Button(row, textvariable=self.render_btn_var, width=22,
+                   command=self._render_selected).pack(side="left")
         ttk.Button(row, text="フォルダを開く", command=self._open_folder).pack(side="left", padx=4)
         ttk.Button(row, text="止める", command=self._stop).pack(side="right")
         self.job_var = tk.StringVar(value="待機中")
@@ -155,8 +164,13 @@ class MatchLauncherApp:
                                      s.preview_label, s.render_label))
         for iid in selected & set(self.statuses):
             self.tree.selection_add(iid)
+        self._update_render_button()
         if not videos:
             self._append_log(f"[ランチャー] 動画が見つかりません: {self.video_dir_var.get()}")
+
+    def _update_render_button(self) -> None:
+        if hasattr(self, "render_btn_var"):
+            self.render_btn_var.set(core.render_button_label(self._selected()))
 
     def _selected(self) -> list[core.MatchStatus]:
         return [self.statuses[i] for i in self.tree.selection() if i in self.statuses]
@@ -195,10 +209,6 @@ class MatchLauncherApp:
             return
         s = targets[0]
         self._save_settings()
-        if not s.scanned:
-            messagebox.showwarning("動画化", "スキャン結果（scan_cache.json）がありません。\n"
-                                   "先に「DB記録」を回してください。")
-            return
         if s.render_steps and not messagebox.askyesno(
                 "動画化", f"renders/{s.stem} には作った素材があります（{s.render_label}）。\n"
                 "パス1をやり直すと実況とフィラーが消えます。続けますか？"):
@@ -211,7 +221,27 @@ class MatchLauncherApp:
         if not self.settings["ec2_url"] and not messagebox.askyesno(
                 "動画化", "EC2のURLが空です。Bedrockを使わずローカルLLMで実況を作りますか？"):
             return
-        self._enqueue(f"動画化 {s.stem}", core.from_scan_cmd(sys.executable, s.stem, self.settings))
+        rescan = False
+        if s.render_mode == "scan_first":
+            if not messagebox.askyesno(
+                    "動画化", f"{s.stem} はまだスキャンしていません。\n"
+                    "DB記録（スキャン・約20分）→パス1を続けて予約します。よろしいですか？"):
+                return
+            rescan = True
+        elif s.render_mode == "stale":
+            answer = messagebox.askyesnocancel(
+                "動画化", f"{s.stem} のスキャン結果は、そのあと直したコードより古いです。\n"
+                "HPやターンの読み方を直したなら、スキャンし直さないと結果に出ません。\n\n"
+                "はい＝スキャンし直してから作る（約20分＋パス1・戦況DBも書き直します）\n"
+                "いいえ＝今のスキャン結果のまま作る（実況の文の作り方だけ直したとき）\n"
+                "キャンセル＝やめる")
+            if answer is None:
+                return
+            rescan = answer
+        if rescan:
+            self._enqueue(f"DB記録 {s.stem}", core.record_only_cmd(sys.executable, s.video, self.settings))
+        self._enqueue(f"動画化 {s.stem}", core.from_scan_cmd(sys.executable, s.stem, self.settings),
+                      needs_prev=rescan)
 
     def _read_ratings(self) -> None:
         targets = self._selected()
@@ -382,8 +412,8 @@ class MatchLauncherApp:
         self.root.after(5000, self._check_sbv2)
 
     # ── 実行 ────────────────────────────────────────────────────
-    def _enqueue(self, label: str, cmd: list[str]) -> None:
-        self.jobs.append((label, cmd))
+    def _enqueue(self, label: str, cmd: list[str], needs_prev: bool = False) -> None:
+        self.jobs.append((label, cmd, needs_prev))
         self._append_log(f"[ランチャー] 予約: {label}")
         if self.proc is None:
             self._start_next()
@@ -394,7 +424,7 @@ class MatchLauncherApp:
             self.current_job = None
             self._update_job_label()
             return
-        label, cmd = self.jobs.pop(0)
+        label, cmd, _needs_prev = self.jobs.pop(0)
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         self._append_log(f"[ランチャー] 開始: {label}")
         self.proc = subprocess.Popen(
@@ -434,6 +464,10 @@ class MatchLauncherApp:
                     self._append_log(f"[ランチャー] {result}: {self.current_job}"
                                      f"（{elapsed // 60}分{elapsed % 60}秒）")
                     self.proc = None
+                    # 失敗したら、それが成功する前提で続けて予約した処理は動かさない
+                    while code != "0" and self.jobs and self.jobs[0][2]:
+                        skipped = self.jobs.pop(0)[0]
+                        self._append_log(f"[ランチャー] 取りやめ: {skipped}（直前の処理が失敗したため）")
                     self.refresh()
                     self._start_next()
                 elif verbose or core.is_summary_line(line):

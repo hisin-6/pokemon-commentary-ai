@@ -5032,3 +5032,68 @@ class TestExtractYukeCandidates:
 
     def test_one_char_tokens_skipped(self):
         assert _extract_yuke_candidates(["ゆけっ！", "・", "リザードン！"]) == [["リザードン"]]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 最大HP（X/Yの分母）の多数決そろえ（2026-12-13）
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestFixHpDenominator:
+    """分母（最大HP）の読み違いをそのポケモンの多数決の最大HPにそろえる。
+    実機 2026-12-09 16-56-13: ボーマンダの「137/172」を「137/472」と2回続けて読み、
+    約75秒間HP29%と扱われて「ほぼ瀕死」と誤実況した。"""
+
+    P0 = (292.0, 1028.0)
+
+    def setup_method(self):
+        self.tracker = BattleStateTracker()
+        self.p = FieldPokemon(name="ボーマンダ", on_field=True, slot_index=0)
+        self.tracker._player.append(self.p)
+
+    def _read(self, hp, times=2):
+        for _ in range(times):
+            self.tracker.assign_hp_from_ocr([(hp, *self.P0)], [])
+
+    def test_misread_denominator_is_fixed(self):
+        """実機の再現: 172/172 が確定したあと 137/472 を2回読んでも 137/172 になる。"""
+        self._read("172/172", times=3)
+        self._read("137/472")
+        assert self.p.hp == "137/172"
+
+    def test_dropped_digit_denominator_is_fixed(self):
+        """分母の桁欠け（17/172 → 17/72）もそろえる（同じ試合で実測）。"""
+        self._read("172/172", times=3)
+        self._read("17/72")
+        assert self.p.hp == "17/172"
+
+    def test_numerator_over_max_is_discarded(self):
+        """分子が最大HPを超える読みは捨てて、直前のHPを保つ。"""
+        self._read("172/172", times=3)
+        self._read("137/172")
+        self._read("437/472")
+        assert self.p.hp == "137/172"
+
+    def test_majority_switches_after_early_misread(self):
+        """最初に読み違えた分母で始まっても、正しい分母の票が上回れば切り替わる。"""
+        fix = self.tracker._fix_hp_denominator
+        assert fix(self.p, "137/472") == "137/472"   # 472: 1票（まだ決まらない）
+        assert fix(self.p, "137/472") == "137/472"   # 472: 2票で最大HPに
+        assert fix(self.p, "137/172") == "137/472"   # 172: 1票 → 472にそろえられる
+        assert fix(self.p, "137/172") == "137/472"   # 172: 2票（同数は先に決まった472のまま）
+        assert fix(self.p, "120/172") == "120/172"   # 172: 3票で逆転
+
+    def test_single_vote_passes_through(self):
+        """最大HPがまだ決まっていない（1票だけ）うちは読みをそのまま使う。"""
+        assert self.tracker._fix_hp_denominator(self.p, "137/472") == "137/472"
+
+    def test_percent_format_untouched(self):
+        """相手側の%表示は対象外。"""
+        opp = FieldPokemon(name="フシギバナ")
+        assert self.tracker._fix_hp_denominator(opp, "28%") == "28%"
+        assert opp.max_hp_votes == {}
+
+    def test_zero_hp_denominator_fixed_on_event_path(self):
+        """気絶イベントの 0/X も分母をそろえる（誤読した分母で0/Xが残らない）。"""
+        self._read("172/172", times=3)
+        self.tracker._assign_hp_by_slot(self.tracker._player, ["0/472"], allow_zero_hp=True)
+        assert self.p.hp == "0/172"

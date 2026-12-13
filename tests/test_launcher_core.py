@@ -171,3 +171,37 @@ def test_team_set_lines_with_form():
     assert core.team_set_lines([{"side": "自分", "pokemon": "バクフーン", "form": "ヒスイ",
                                  "item": "こだわりスカーフ", "ability": "おみとおし", "move1": "ふんか"}]) == [
         "自分 バクフーン(ヒスイ) @こだわりスカーフ（おみとおし）: ふんか"]
+
+
+def _set_mtime(path: Path, t: float) -> None:
+    import os
+    os.utime(path, (t, t))
+
+
+def test_scan_stale_when_source_newer(tmp_path):
+    """スキャンの後に src/ のコードを直したら「スキャンが古い」になる（2026-12-13）。
+    実機 16-56-13: HPの読み方を直したのに --from-scan で回して結果が変わらなかった。"""
+    cache = tmp_path / "renders/_record_only/A/scan_cache.json"
+    _touch(cache, "{}")
+    _touch(tmp_path / "src/pipeline.py")
+    _touch(tmp_path / "src/__pycache__/pipeline.cpython-312.py")  # キャッシュは数えない
+    _set_mtime(cache, 1000)
+    _set_mtime(tmp_path / "src/pipeline.py", 2000)
+    _set_mtime(tmp_path / "src/__pycache__/pipeline.cpython-312.py", 9999)
+    (s,) = core.collect_status([Path("v/A.mp4")], {"A": {"outcome": "勝ち"}}, root=tmp_path)
+    assert (s.scan_stale, s.record_label, s.render_mode) == (True, "済（スキャンが古い）", "stale")
+    assert core.render_button_label([s]) == "動画化（要再スキャン）"
+
+    _set_mtime(cache, 3000)  # スキャンし直した
+    (s,) = core.collect_status([Path("v/A.mp4")], {"A": {"outcome": "勝ち"}}, root=tmp_path)
+    assert (s.scan_stale, s.record_label, s.render_mode) == (False, "済", "ready")
+    assert core.render_button_label([s]) == "動画化（パス1）"
+
+
+def test_render_mode_without_scan(tmp_path):
+    """スキャン結果が無ければ「スキャンから」（DB記録→パス1）。src/ が無くても古い扱いにしない。"""
+    (s,) = core.collect_status([Path("v/A.mp4")], {}, root=tmp_path)
+    assert (s.render_mode, s.scan_stale) == ("scan_first", False)
+    assert core.render_button_label([s]) == "動画化（スキャンから）"
+    assert core.render_button_label([s, s]) == "動画化（パス1）"  # 複数選んだときは変えない
+    assert core.render_button_label([]) == "動画化（パス1）"
