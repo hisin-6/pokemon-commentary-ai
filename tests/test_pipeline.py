@@ -5135,3 +5135,66 @@ class TestRedundantMoveUsed:
     def test_only_move_used_is_target(self):
         evs = [self._ev("move_single", 227.0, 3), self._ev("move_single", 229.0, 3)]
         assert not Pipeline._is_redundant_move_used(evs, 1)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 実況文が出力上限で途中で切れたときの頼み直し（2026-12-13）
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestBedrockTruncatedCommentary:
+    """実機 2026-12-09 16-56-13 の5分33秒: EC2ログ tokens_out=256（上限）で
+    「ドリュウズが倒れた後、相手がどう対応して」と切れた実況が音声になった。"""
+
+    CUT = "ドリュウズが倒れた後、相手がどう対応して"
+
+    @staticmethod
+    def _resp(commentary, out_tokens=100, stop_reason="end_turn", with_stop=True):
+        data = {"success": True, "commentary": commentary, "analysis": "a",
+                "usage": {"input_tokens": 1, "output_tokens": out_tokens}}
+        if with_stop:
+            data["stop_reason"] = stop_reason
+        m = MagicMock()
+        m.json.return_value = data
+        return m
+
+    def _call(self, monkeypatch, responses):
+        import src.pipeline as pm
+        calls = iter(responses)
+        posted = []
+
+        def fake_post(*a, **k):
+            posted.append(1)
+            return next(calls)
+        monkeypatch.setattr(pm.requests, "post", fake_post)
+        monkeypatch.setattr(pm, "_build_bedrock_context", lambda *a, **k: {})
+        monkeypatch.setattr(pm, "_log_bedrock_send", lambda *a, **k: None)
+        result = pm._call_bedrock_text("http://x", {}, "move_used", [])
+        return result, len(posted)
+
+    def test_retry_when_cut_by_max_tokens(self, monkeypatch):
+        (text, _), n = self._call(monkeypatch, [
+            self._resp(self.CUT, 512, "max_tokens"), self._resp("バクフーンが戻ってきた！", 150)])
+        assert (text, n) == ("バクフーンが戻ってきた！", 2)
+
+    def test_trim_when_retry_also_cut(self, monkeypatch):
+        (text, _), n = self._call(monkeypatch, [
+            self._resp("ドリュウズが倒れた！相手はどう対応して", 512, "max_tokens"),
+            self._resp("ドリュウズが倒れた！相手はどう対応して", 512, "max_tokens")])
+        assert (text, n) == ("ドリュウズが倒れた！", 2)
+
+    def test_none_when_nothing_complete(self, monkeypatch):
+        """言い切った文が1つも無ければ失敗扱い（ローカルLLMの作り直しに回る）。"""
+        (text, _), _n = self._call(monkeypatch, [
+            self._resp(self.CUT, 512, "max_tokens"), self._resp(self.CUT, 512, "max_tokens")])
+        assert text is None
+
+    def test_legacy_server_detected_by_256_tokens(self, monkeypatch):
+        """stop_reason を返さない古いサーバーは出力トークン数256で判定する（デプロイ前も効く）。"""
+        (text, _), n = self._call(monkeypatch, [
+            self._resp(self.CUT, 256, with_stop=False), self._resp("持ちこたえた！", 120, with_stop=False)])
+        assert (text, n) == ("持ちこたえた！", 2)
+
+    def test_normal_response_is_not_retried(self, monkeypatch):
+        """句読点が無くても上限で止まっていなければそのまま使う（「〜に当たった」等の言い切り）。"""
+        (text, _), n = self._call(monkeypatch, [self._resp("インファイトはオオニューラに当たった", 245)])
+        assert (text, n) == ("インファイトはオオニューラに当たった", 1)

@@ -697,6 +697,18 @@ class TestVisionEndpoint:
         assert "commentary" in data
         assert "usage" in data
 
+    def test_stop_reason_and_max_tokens(self, client):
+        """出力上限は VISION_MAX_TOKENS（512）で、stop_reason を返す（2026-12-13）。
+        256だと【状況】が長いイベントで【実況】が途中で切れていた。"""
+        body = {"content": [{"text": "【状況】長い\n【実況】ドリュウズが倒れた後、相手がどう対応して"}],
+                "usage": {"input_tokens": 100, "output_tokens": 512}, "stop_reason": "max_tokens"}
+        mock_resp = {"body": MagicMock(read=MagicMock(return_value=json.dumps(body).encode()))}
+        with patch.object(server_module.bedrock, "invoke_model", return_value=mock_resp) as mock_invoke:
+            resp = client.post("/api/vision", json=_valid_vision_payload())
+        sent = json.loads(mock_invoke.call_args.kwargs["body"])
+        assert sent["max_tokens"] == server_module.VISION_MAX_TOKENS == 512
+        assert resp.get_json()["stop_reason"] == "max_tokens"
+
     def test_bedrock_timeout_returns_504(self, client):
         """Bedrock タイムアウト時は 504 を返す。"""
         from botocore.exceptions import ReadTimeoutError as _ReadTimeoutError

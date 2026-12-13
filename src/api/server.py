@@ -33,6 +33,10 @@ from flask import Flask, jsonify, request
 BEDROCK_REGION = os.environ.get("BEDROCK_REGION", "ap-southeast-2")
 BEDROCK_MODEL_ID = "au.anthropic.claude-haiku-4-5-20251001-v1:0"
 BEDROCK_TIMEOUT_SEC = 5
+# /api/vision の出力上限。【状況】→【実況】の順に書かせるので、状況が長いと実況が
+# 途中で切れる（2026-12-13: 256で上限に達し「ドリュウズが倒れた後、相手がどう対応して」で
+# 切れた実例。ヒントの多いイベントは245前後まで来ていた）。課金は実際の出力分だけ
+VISION_MAX_TOKENS = 512
 # 台本パス（/api/script）用の読み取りタイムアウト。テキストのみだが生成量が
 # 多く（フィラー最大4件/区間×60〜100字・max_tokens 3000）5秒では足りない。
 # オフライン処理なのでライブ用の短いタイムアウトを適用しない。
@@ -1060,7 +1064,7 @@ def vision():
     content.append({"type": "text", "text": prompt_text})
     request_body = {
         "anthropic_version": "bedrock-2023-05-31",
-        "max_tokens": 256,
+        "max_tokens": VISION_MAX_TOKENS,
         "messages": [
             {
                 "role": "user",
@@ -1096,10 +1100,15 @@ def vision():
     result = json.loads(response["body"].read())
     raw_text = result["content"][0]["text"].strip()
     usage = result.get("usage", {})
+    stop_reason = result.get("stop_reason")
 
     analysis, commentary = _parse_commentary(raw_text)
 
-    logger.info("Vision分析完了 latency=%dms tokens_in=%s tokens_out=%s", latency_ms, usage.get("input_tokens"), usage.get("output_tokens"))
+    logger.info("Vision分析完了 latency=%dms tokens_in=%s tokens_out=%s stop_reason=%s",
+                latency_ms, usage.get("input_tokens"), usage.get("output_tokens"), stop_reason)
+    if stop_reason == "max_tokens":
+        logger.warning("出力が上限（%d）で止まったため実況文が途中で切れている可能性: %s",
+                       VISION_MAX_TOKENS, commentary)
     logger.info("実況文: %s", commentary)
 
     return jsonify({
@@ -1111,6 +1120,7 @@ def vision():
             "output_tokens": usage.get("output_tokens", 0),
         },
         "latency_ms": latency_ms,
+        "stop_reason": stop_reason,
     })
 
 

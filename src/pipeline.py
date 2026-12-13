@@ -3208,6 +3208,32 @@ def _call_bedrock_vision(
         return None, None
 
 
+# 実況文が出力上限で途中で切れたときに頼み直す回数（2026-12-13）
+_BEDROCK_TRUNCATED_RETRIES = 1
+# 古いサーバー（stop_reason を返さない・出力上限256）でも切れたと判断するための値
+_LEGACY_VISION_MAX_TOKENS = 256
+
+
+def _bedrock_output_truncated(data: dict) -> bool:
+    """EC2 API の応答が出力上限で止まった（＝実況文が途中で切れている）か。
+    実機 2026-12-09 16-56-13 の5分33秒: 上限256に達して「ドリュウズが倒れた後、
+    相手がどう対応して」で切れた実況がそのまま音声になった。
+    stop_reason を返すサーバー（2026-12-13〜）はそれで判定し、返さない古いサーバーは
+    出力トークン数が上限256に達したかで判定する。"""
+    if not data.get("success"):
+        return False
+    if "stop_reason" in data:
+        return data.get("stop_reason") == "max_tokens"
+    out = (data.get("usage") or {}).get("output_tokens") or 0
+    return out >= _LEGACY_VISION_MAX_TOKENS
+
+
+def _trim_to_last_sentence(text: str) -> str:
+    """最後の「。！？!?」までを残す。言い切った文が1つも無ければ空文字。"""
+    m = re.search(r'^.*[。！？!?]', text.strip(), flags=re.S)
+    return m.group(0).strip() if m else ""
+
+
 def _call_bedrock_text(
     ec2_url: str,
     game_state: dict,
@@ -3232,12 +3258,21 @@ def _call_bedrock_text(
             "battle_state": battle_context or {},
         }
         _log_bedrock_send(context, payload["battle_state"])
-        resp = requests.post(f"{ec2_url}/api/vision", json=payload, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("success"):
-            log.debug(f"Bedrock tokens: in={data.get('usage',{}).get('input_tokens')} out={data.get('usage',{}).get('output_tokens')} latency={data.get('latency_ms')}ms")
-        return data.get("commentary"), data.get("analysis")
+        data: dict = {}
+        for attempt in range(1 + _BEDROCK_TRUNCATED_RETRIES):
+            resp = requests.post(f"{ec2_url}/api/vision", json=payload, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("success"):
+                log.debug(f"Bedrock tokens: in={data.get('usage',{}).get('input_tokens')} out={data.get('usage',{}).get('output_tokens')} latency={data.get('latency_ms')}ms")
+            if not _bedrock_output_truncated(data):
+                return data.get("commentary"), data.get("analysis")
+            log.warning("[実況切れ] 出力が上限で止まった（%d回目）: %s",
+                        attempt + 1, data.get("commentary"))
+        # 頼み直しても切れた → 言い切っている文までで使う（無ければ失敗扱い）
+        trimmed = _trim_to_last_sentence(data.get("commentary") or "")
+        log.warning("[実況切れ] 言い切った文までに切り詰め: %s", trimmed or "（残らない→失敗扱い）")
+        return (trimmed or None), data.get("analysis")
     except Exception as e:
         log.warning(f"Bedrock Text 呼び出しスキップ: {e}")
         return None, None
