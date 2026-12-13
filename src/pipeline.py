@@ -5168,6 +5168,38 @@ class Pipeline:
             log.info("[レンダ] 音声はまだ合成していません。次にパス1.2を実行してください: "
                      "scripts/synthesize_tts.py %s（要 GPT-SoVITSサーバー）", render_sink.out_dir)
 
+    # move_used の直前にある同じターンの技の実況を「同じ内容」とみなす時間幅（秒）。
+    # move_used は通信待機中が消えてから退出猶予（_COMM_EXIT_GRACE_SEC=3秒）の後に
+    # 確定するので、先に始めた密集OCRが読んだ最初の技はこの幅に入る
+    _REDUNDANT_MOVE_USED_SEC = 5.0
+
+    @classmethod
+    def _is_redundant_move_used(cls, events: list[dict], i: int) -> bool:
+        """events[i] が、直前の同じターンの技の実況（move_single）と同じことを言うだけの
+        move_used か（2026-12-13）。
+
+        2026-12-12の「通信待機中が消えたら密集OCRを先に始める」で、ターン最初の技が
+        move_used の確定（退出猶予3秒の後）より先に読めるようになった。その結果、
+        move_single の約2秒後に move_used が来て、技ログの最新＝さっき実況した技を
+        もう一度実況していた（実機 2026-12-09 16-56-13: 3分47秒→3分49秒、4分31秒→
+        4分33秒、5分51秒→5分53秒。「ボーマンダが再びハイパーボイスを放つ！」と
+        1回しか撃っていない技を2回撃ったように言った）。
+        交代ヒント（switch_focus）がある move_used は新しく出てきたポケモンの話が
+        できるので残す。"""
+        ev = events[i]
+        if ev.get("event_type") != "move_used":
+            return False
+        if (ev.get("game_state") or {}).get("switch_focus"):
+            return False
+        turn = (ev.get("battle_context") or {}).get("turn")
+        for prev in reversed(events[:i]):
+            if ev["event_time"] - prev["event_time"] > cls._REDUNDANT_MOVE_USED_SEC:
+                break
+            if (prev.get("event_type") == "move_single"
+                    and (prev.get("battle_context") or {}).get("turn") == turn):
+                return True
+        return False
+
     def _generate_posthoc_commentary(self) -> None:
         """動画モードの後付け実況生成（ADR-009追記）。
 
@@ -5410,6 +5442,10 @@ class Pipeline:
             # --record-only（2026-12-09）: DBに記録したら実況生成には進まない
             # （getattr: テストが部分構築のPipelineでこのメソッドを呼ぶため）
             if getattr(self, "_record_only", False):
+                continue
+            if self._is_redundant_move_used(self._pending_render_events, i):
+                log.info("[move_used重複スキップ] t=%.1fs 同じターンの技の実況が直前にあり、"
+                         "交代の新情報も無いため実況生成をスキップ", ev["event_time"])
                 continue
             bedrock_commentary, bedrock_analysis = _call_bedrock_text(
                 self._ec2_url, ev["game_state"], ev["event_type"], history,

@@ -5097,3 +5097,41 @@ class TestFixHpDenominator:
         self._read("172/172", times=3)
         self.tracker._assign_hp_by_slot(self.tracker._player, ["0/472"], allow_zero_hp=True)
         assert self.p.hp == "0/172"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 技の実況の直後の move_used を重ねない（2026-12-13）
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestRedundantMoveUsed:
+    """実機 2026-12-09 16-56-13: ターン最初の技（move_single）の約2秒後に move_used が来て、
+    同じ技をもう一度実況していた（「ボーマンダが再びハイパーボイスを放つ！」）。"""
+
+    @staticmethod
+    def _ev(event_type, t, turn, switch_focus=None):
+        return {"event_type": event_type, "event_time": t, "battle_context": {"turn": turn},
+                "game_state": {"switch_focus": switch_focus} if switch_focus else {}}
+
+    def test_move_used_right_after_move_single_is_skipped(self):
+        evs = [self._ev("move_single", 351.8, 5), self._ev("move_used", 353.8, 5)]
+        assert Pipeline._is_redundant_move_used(evs, 1)
+
+    def test_move_used_with_switch_focus_is_kept(self):
+        """新しく出てきたポケモンの話ができる move_used は残す（4分19秒・5分33秒）。"""
+        evs = [self._ev("move_single", 331.0, 4), self._ev("move_used", 333.6, 4, "相手のバクフーン")]
+        assert not Pipeline._is_redundant_move_used(evs, 1)
+
+    def test_move_used_without_preceding_move_is_kept(self):
+        """最初の技が読めなかったターンは move_used がターンの実況になるので残す。"""
+        evs = [self._ev("turn_start", 300.0, 5), self._ev("move_used", 320.0, 5)]
+        assert not Pipeline._is_redundant_move_used(evs, 1)
+
+    def test_previous_turn_or_far_move_single_does_not_count(self):
+        evs = [self._ev("move_single", 227.0, 3), self._ev("move_used", 229.0, 4)]
+        assert not Pipeline._is_redundant_move_used(evs, 1)  # 前のターンの技
+        evs = [self._ev("move_single", 220.0, 3), self._ev("move_used", 229.0, 3)]
+        assert not Pipeline._is_redundant_move_used(evs, 1)  # 5秒より前の技
+
+    def test_only_move_used_is_target(self):
+        evs = [self._ev("move_single", 227.0, 3), self._ev("move_single", 229.0, 3)]
+        assert not Pipeline._is_redundant_move_used(evs, 1)
