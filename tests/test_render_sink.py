@@ -919,3 +919,141 @@ class TestGeneratePosthocCommentary:
             (Path(p._video_path).stem,)).fetchall()
         conn.close()
         assert rows == [("1", "あめ", "勝ち"), ("2", None, "勝ち")]
+
+
+class TestPosthocOverlapFixes:
+    """後付け生成の実況の重なり対策（2026-12-14・実機 2026-12-09 16-56-13）。
+
+    ① move_single で HP0% を観測しても、直後に気絶イベントがあれば「倒れた」は気絶の実況に任せる
+    ② まもるで防がれただけの技は、守る技をもう実況していれば実況を作らない
+    ③ 次のイベントまでが短いと、実況文の文字数に上限を付ける
+    """
+
+    def _make_pipeline(self, tmp_path):
+        return TestGeneratePosthocCommentary._make_pipeline(None, tmp_path)
+
+    @staticmethod
+    def _ev(t, event_type, battle_context=None, game_state=None):
+        return {"event_time": t, "event_type": event_type,
+                "game_state": dict({"ocr_text": ""}, **(game_state or {})),
+                "battle_context": battle_context if battle_context is not None else {},
+                "move_log": [], "render_context": {}}
+
+    @staticmethod
+    def _run(p, monkeypatch):
+        calls = []
+
+        def fake_call(ec2_url, game_state, event_type, history, battle_context,
+                      classifier, move_log, **kwargs):
+            calls.append((event_type, dict(game_state), dict(battle_context or {})))
+            return (f"実況{len(calls)}", "a")
+
+        monkeypatch.setattr(pipeline_module, "_call_bedrock_text", fake_call)
+        p._generate_posthoc_commentary()
+        return calls
+
+    @staticmethod
+    def _opp(name, hp):
+        return {"player": [], "opponent": [{"name": name, "hp_pct": hp, "status": None}]}
+
+    def _setup_ko(self, p):
+        p._panel_state_history = [(290.0, self._opp("ドリュウズ", 23.0)),
+                                  (296.0, self._opp("ドリュウズ", 0.0))]
+        p._protect_history = []
+        p._miss_history = []
+        p._flinch_history = []
+
+    def test_ko_is_left_to_following_faint_event(self, tmp_path, monkeypatch):
+        """技の9.7秒後に「たおれた」の気絶イベントがある＝技の実況では倒したと言わせず、
+        気絶イベントはスキップしない（以前は技の実況が「倒した」を先取りし、気絶側が消えた）。"""
+        p = self._make_pipeline(tmp_path)
+        self._setup_ko(p)
+        p._pending_render_events = [
+            self._ev(293.5, "move_single"),
+            self._ev(303.2, "faint", {"player_bench": "なし",
+                                      "opponent_bench": "ムクホーク(ひんし) / ドリュウズ(ひんし)"}),
+        ]
+        calls = self._run(p, monkeypatch)
+        assert [c[0] for c in calls] == ["move_single", "faint"]
+        hint = calls[0][2]["move_target_hint"]
+        assert "23%→0%" in hint and "気絶の実況で伝える" in hint
+        assert "ドリュウズ" not in calls[1][1].get("faint_repeat_hint", "")
+
+    def test_ko_without_following_faint_is_still_told_by_move(self, tmp_path, monkeypatch):
+        """気絶イベントが続かない（読み逃し等）なら、従来どおり技の実況で伝えたことにする。"""
+        p = self._make_pipeline(tmp_path)
+        self._setup_ko(p)
+        p._pending_render_events = [
+            self._ev(293.5, "move_single"),
+            self._ev(400.0, "faint", {"player_bench": "なし", "opponent_bench": "ドリュウズ(ひんし)"}),
+        ]
+        calls = self._run(p, monkeypatch)
+        assert "気絶の実況で伝える" not in calls[0][2]["move_target_hint"]
+        assert [c[0] for c in calls] == ["move_single"]   # 気絶イベントは全員報告済みでスキップ
+
+    def _setup_protect(self, p):
+        p._panel_state_history = [
+            (150.0, {"player": [{"name": "ボーマンダ", "hp_pct": 100.0, "status": None}], "opponent": []}),
+            (158.0, {"player": [{"name": "ボーマンダ", "hp_pct": 80.0, "status": None}], "opponent": []}),
+        ]
+        p._protect_history = [(156.0, "自分側", "アシレーヌ"), (168.0, "自分側", "アシレーヌ")]
+        p._miss_history = []
+        p._flinch_history = []
+
+    def test_blocked_only_move_is_skipped_after_protect_was_told(self, tmp_path, monkeypatch):
+        p = self._make_pipeline(tmp_path)
+        self._setup_protect(p)
+        p._pending_render_events = [
+            self._ev(142.5, "move_single", {"turn": 1}, {"move_focus": "アシレーヌのまもる"}),
+            self._ev(154.3, "move_single", {"turn": 1, "move_range_hint": "相手全体"},
+                     {"move_focus": "相手のバクフーンのふんか"}),
+            self._ev(166.6, "move_single", {"turn": 1}, {"move_focus": "相手のフシギバナのヘドロばくだん"}),
+            self._ev(193.3, "move_used", {"turn": 2}),
+        ]
+        calls = self._run(p, monkeypatch)
+        # ヘドロばくだん（防がれただけ）は実況しない
+        assert [c[1].get("move_focus") for c in calls if c[0] == "move_single"] == [
+            "アシレーヌのまもる", "相手のバクフーンのふんか"]
+        # ふんか（ボーマンダに被弾あり）は残し、防いだことは短く、と添える
+        funka = calls[1][2]["move_target_hint"]
+        assert "100%→80%" in funka and "既に実況済み" in funka
+
+    def test_first_blocked_move_is_kept_when_protect_itself_was_not_seen(self, tmp_path, monkeypatch):
+        """まもるの技そのものを読み逃した場合、最初に防がれた技は実況する（まもるの話が0回にならない）。"""
+        p = self._make_pipeline(tmp_path)
+        self._setup_protect(p)
+        p._panel_state_history = []
+        p._pending_render_events = [
+            self._ev(154.3, "move_single", {"turn": 1}, {"move_focus": "相手のバクフーンのふんか"}),
+            self._ev(166.6, "move_single", {"turn": 1}, {"move_focus": "相手のフシギバナのヘドロばくだん"}),
+        ]
+        calls = self._run(p, monkeypatch)
+        assert [c[1].get("move_focus") for c in calls] == ["相手のバクフーンのふんか"]
+
+    def test_protect_from_previous_turn_does_not_skip(self, tmp_path, monkeypatch):
+        p = self._make_pipeline(tmp_path)
+        self._setup_protect(p)
+        p._panel_state_history = []
+        p._pending_render_events = [
+            self._ev(142.5, "move_single", {"turn": 1}, {"move_focus": "アシレーヌのまもる"}),
+            self._ev(166.6, "move_single", {"turn": 2}, {"move_focus": "相手のフシギバナのヘドロばくだん"}),
+        ]
+        calls = self._run(p, monkeypatch)
+        assert len(calls) == 2
+
+    def test_speech_char_limit_from_gap_to_next_event(self, tmp_path, monkeypatch):
+        p = self._make_pipeline(tmp_path)
+        p._panel_state_history = []
+        p._protect_history = []
+        p._miss_history = []
+        p._flinch_history = []
+        p._pending_render_events = [
+            self._ev(140.3, "mega_evolution"),   # 次まで2.2秒 → 最低の15文字
+            self._ev(142.5, "move_used"),        # 次まで5.4秒 → 27文字
+            self._ev(147.9, "move_used"),        # 次まで20秒 → 上限なし
+            self._ev(167.9, "battle_end"),       # 試合終了には付けない
+        ]
+        calls = self._run(p, monkeypatch)
+        limits = [c[2].get("speech_char_limit") for c in calls]
+        assert limits == [15, 27, None, None]
+        assert p._pending_render_events[1]["render_context"]["speech_char_limit"] == 27

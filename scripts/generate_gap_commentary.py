@@ -322,7 +322,8 @@ def main(argv=None) -> int:
     for f in dropped:
         logger.warning("ギャップ範囲外のため破棄: t=%.1fs %s", f["time"], f["text"][:30])
     for f in fillers:
-        print(f"  {f['time']:>7.1f}s  {f['text']}")
+        mm, ss = divmod(int(f["time"]), 60)
+        print(f"  {f['time']:>7.1f}s（{mm}分{ss:02d}秒）  {f['text']}")
 
     if args.dry_run:
         logger.info("dry-run のためここまで（fillers.jsonl 未更新）")

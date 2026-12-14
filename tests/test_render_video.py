@@ -591,3 +591,44 @@ class TestLoadManifest:
                                                  encoding="utf-8")
         entries = rcv.load_manifest(tmp_path)
         assert [e["event_time"] for e in entries] == [63.0, 133.2, 144.0]
+
+
+class TestOwnMovesOnPanel:
+    """自分の型（技4つ）を登録してあれば、使う前からパネルに出す（2026-12-14）。"""
+
+    OWN = {"ボーマンダ": ["りゅうせいぐん", "ハイパーボイス", "おいかぜ", "まもる"],
+           "アシレーヌ": ["めいそう", "ハイパーボイス"]}
+
+    def test_registered_moves_shown_before_use(self):
+        moves = rcv._panel_moves({}, "ボーマンダ", "自分", self.OWN)
+        assert moves == ["りゅうせいぐん", "ハイパーボイス", "おいかぜ", "まもる"]
+
+    def test_mega_name_and_fill_with_observed(self):
+        assert rcv._panel_moves({}, "メガボーマンダ", "自分", self.OWN)[0] == "りゅうせいぐん"
+        observed = {"アシレーヌ": [("ムーンフォース", "自分"), ("めいそう", "自分")]}
+        assert rcv._panel_moves(observed, "アシレーヌ", "自分", self.OWN) == [
+            "めいそう", "ハイパーボイス", "ムーンフォース"]
+
+    def test_opponent_and_unregistered_use_observed_only(self):
+        observed = {"ボーマンダ": [("じしん", "相手")], "ゴリランダー": [("ねこだまし", "自分")]}
+        assert rcv._panel_moves(observed, "ボーマンダ", "相手", self.OWN) == ["じしん"]
+        assert rcv._panel_moves(observed, "ゴリランダー", "自分", self.OWN) == ["ねこだまし"]
+        assert rcv._panel_moves(observed, "ゴリランダー", "自分", None) == ["ねこだまし"]
+
+    def test_panel_lines_contain_registered_moves(self):
+        state = _panel_state(10.0, player=[{"name": "ボーマンダ", "hp_pct": 100,
+                                            "hp_text": "172/172", "status": None}])
+        lines = rcv.build_panel_events([state], [], video_end=20.0, own_moves=self.OWN)
+        text = "\n".join(lines)
+        assert "技:りゅうせいぐん/ハイパーボイス" in text
+        assert "おいかぜ/まもる" in text
+
+    def test_load_own_moves_from_preview_own_sets(self, tmp_path):
+        (tmp_path / "team_preview.json").write_text(json.dumps({
+            "own_team": ["ボーマンダ"], "opponent_team": [],
+            "own_sets": [{"pokemon": "ボーマンダ", "moves": ["おいかぜ", "まもる"]}],
+        }, ensure_ascii=False), encoding="utf-8")
+        assert rcv.load_own_moves(tmp_path, r"D:\録画\x.mp4") == {"ボーマンダ": ["おいかぜ", "まもる"]}
+
+    def test_load_own_moves_empty_without_data(self, tmp_path):
+        assert rcv.load_own_moves(tmp_path, None) == {}

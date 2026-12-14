@@ -235,3 +235,35 @@ def test_main_passes_sbv2_url(render_dir, fake_client):
     (render_dir / "render_info.json").write_text(json.dumps({"tts_engine": "sbv2"}), encoding="utf-8")
     rf.main([str(render_dir), "--edit", "0=x", "--sbv2-url", "http://example:5100"])
     assert fake_client.instances[0].sbv2_url == "http://example:5100"
+
+
+# ── --target manifest（本編の実況を直す・2026-12-14） ─────────────
+
+def test_main_target_manifest_updates_manifest_with_event_type(tmp_path, fake_client, monkeypatch):
+    (tmp_path / "wav").mkdir()
+    rows = [
+        {"seq": 1, "event_time": 10.0, "event_type": "move_single", "commentary": "旧本編",
+         "wav": "wav/0001_move_single.wav", "duration": 3.0, "context": {"turn": 1}},
+    ]
+    (tmp_path / "wav/0001_move_single.wav").write_bytes(b"OLD")
+    rf.write_jsonl(tmp_path / "manifest.jsonl", rows)
+    seen = []
+    real = rf.generate_wav_for_event
+    monkeypatch.setattr(rf, "generate_wav_for_event",
+                        lambda c, t, e: (seen.append(e), real(c, t, e))[1])
+
+    rc = rf.main([str(tmp_path), "--target", "manifest", "--edit", "1=あたらしい"])
+    assert rc == 0
+    new = rf.load_jsonl(tmp_path / "manifest.jsonl")[0]
+    assert new["commentary"] == "あたらしい"
+    assert new["duration"] == pytest.approx(0.5)
+    assert new["context"] == {"turn": 1}          # 他のフィールドは不変
+    assert (tmp_path / "wav/0001_move_single.wav").read_bytes() != b"OLD"
+    assert seen == ["move_single"]                 # 話す速さは本編のイベント種別で決める
+    assert not (tmp_path / "fillers.jsonl").exists()
+
+
+def test_main_target_manifest_missing_file_returns_1(tmp_path, fake_client, capsys):
+    rc = rf.main([str(tmp_path), "--target", "manifest", "--edit", "1=x"])
+    assert rc == 1
+    assert "manifest.jsonl" in capsys.readouterr().err

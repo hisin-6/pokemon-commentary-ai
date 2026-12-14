@@ -205,3 +205,51 @@ def test_render_mode_without_scan(tmp_path):
     assert core.render_button_label([s]) == "動画化（スキャンから）"
     assert core.render_button_label([s, s]) == "動画化（パス1）"  # 複数選んだときは変えない
     assert core.render_button_label([]) == "動画化（パス1）"
+
+
+def test_gap_commentary_cmd_relative_path_and_dry_run():
+    settings = dict(core.DEFAULT_SETTINGS, ec2_url="http://1.2.3.4:5000", persona="neutral")
+    render_dir = core.PROJECT_ROOT / "renders" / "2026-12-09 16-56-13"
+    cmd = core.gap_commentary_cmd("py", render_dir, settings, dry_run=True)
+    assert cmd[1] == "scripts/generate_gap_commentary.py"
+    assert cmd[2] == str(Path("renders/2026-12-09 16-56-13"))   # 空白入りでも1つの引数
+    assert cmd[cmd.index("--ec2-url") + 1] == "http://1.2.3.4:5000"
+    assert cmd[cmd.index("--persona") + 1] == "neutral"
+    assert cmd[-1] == "--dry-run"
+    assert "--dry-run" not in core.gap_commentary_cmd("py", render_dir, settings, dry_run=False)
+
+
+def test_render_tts_engine(tmp_path):
+    assert core.render_tts_engine(tmp_path) == "voicevox"          # 記録が無い古い素材
+    (tmp_path / "render_info.json").write_text('{"tts_engine": "sbv2"}', encoding="utf-8")
+    assert core.render_tts_engine(tmp_path) == "sbv2"
+
+
+def test_summary_log_shows_filler_lines():
+    assert core.is_summary_line("    140.2s（2分20秒）  おっ、ここで動いてきたね")
+    assert core.is_summary_line("INFO 無言区間 12箇所: 0〜89s")
+    assert core.is_summary_line("INFO dry-run のためここまで（fillers.jsonl 未更新）")
+    assert not core.is_summary_line("INFO [OCR] 140.2s ボーマンダ")
+
+
+def test_to_wsl_path():
+    assert core.to_wsl_path(r"C:\Users\rotat\AITuberProject") == "/mnt/c/Users/rotat/AITuberProject"
+    assert core.to_wsl_path("/mnt/c/x") == "/mnt/c/x"
+
+
+def test_compose_and_spoiler_cmd_run_in_wsl_with_space_in_name():
+    render_dir = core.PROJECT_ROOT / "renders" / "2026-12-09 16-56-13"
+    cmd = core.compose_cmd(render_dir)
+    assert cmd[:2] == ["wsl.exe", "--cd"]
+    assert "--exec" in cmd                       # シェルを通さない＝空白入りの名前が割れない
+    assert cmd[cmd.index("python3") + 1] == "scripts/render_commentary_video.py"
+    assert "renders/2026-12-09 16-56-13" in cmd
+    assert cmd[-2:] == ["--layout", "biim"]
+    spoiler = core.spoiler_check_cmd(render_dir)
+    assert spoiler[-2:] == ["scripts/check_spoilers.py", "renders/2026-12-09 16-56-13"]
+
+
+def test_summary_log_shows_spoiler_timeline_and_compose():
+    assert core.is_summary_line(" ★F  310.0s ドリュウズを倒して")
+    assert core.is_summary_line(" EV  275.9s ドリュウズには")
+    assert core.is_summary_line("INFO 合成完了: renders/x/x_commentary_biim.mp4")

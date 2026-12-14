@@ -422,6 +422,39 @@ def _moves_for_side(moves_map: dict, name: str, side: str) -> list:
             if s is None or s == side][:_PANEL_MOVES_MAX]
 
 
+def _panel_moves(moves_map: dict, name: str, side: str, own_moves: dict | None) -> list:
+    """パネルに出す技（2026-12-14）。自分のポケモンで型（技4つ）を登録してあれば、
+    使う前から登録した技を出す。登録が4つ未満なら、画面で見た技で残りを埋める。"""
+    observed = _moves_for_side(moves_map, name, side)
+    if side != "自分" or not own_moves:
+        return observed
+    base = name[len("メガ"):] if name.startswith("メガ") else name
+    registered = own_moves.get(name) or own_moves.get(base) or []
+    if not registered:
+        return observed
+    return (list(registered) + [m for m in observed if m not in registered])[:_PANEL_MOVES_MAX]
+
+
+def load_own_moves(render_dir: Path, video_raw: str | None = None) -> dict:
+    """自分の型の技（ポケモン名 → 技のリスト）。選出入力（team_preview.json の own_sets）、
+    無ければ構築名（match_info.json）のプリセットから読む。読めなければ空（2026-12-14）。"""
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        from pathlib import PureWindowsPath
+
+        from src.analytics.match_info import find_match_info
+        from src.pokedb.team_preview import load_team_preview, team_sets_for_match
+        stem = PureWindowsPath(video_raw).stem if video_raw else render_dir.name
+        build_name = find_match_info(stem, render_dir).get("build_name")
+        sets = team_sets_for_match(load_team_preview(render_dir), build_name)
+    except Exception as e:  # 型が読めなくても合成は止めない（技は今までどおり見た分だけ）
+        logger.warning("自分の型の読み込みに失敗（パネルの技は見た分だけ出します）: %s", e)
+        return {}
+    return {e["pokemon"]: list(e["moves"]) for e in sets if e.get("pokemon") and e.get("moves")}
+
+
 def _moves_lines(known: list) -> tuple:
     """技表示の2行（各2枠・未判明は?）を返す。例: 技:インファイト/ねこだまし"""
     slots = list(known[:_PANEL_MOVES_MAX])
@@ -430,7 +463,7 @@ def _moves_lines(known: list) -> tuple:
 
 
 def _panel_dialogues(start: float, end: float, state: dict | None,
-                     moves_map: dict) -> list:
+                     moves_map: dict, own_moves: dict | None = None) -> list:
     """1キーフレーム区間ぶんの戦況パネルDialogue行を生成する。"""
     t0, t1 = _ass_time(start), _ass_time(end)
     lines = []
@@ -460,7 +493,7 @@ def _panel_dialogues(start: float, end: float, state: dict | None,
                 pct = max(0, min(100, int(pct)))
                 fill = max(1, round(_PANEL_BAR_W * pct / 100))
                 dlg(2, _panel_bar(_PANEL_TEXT_X, bar_y, fill, _hp_bar_color(pct)))
-            line1, line2 = _moves_lines(_moves_for_side(moves_map, p["name"], side))
+            line1, line2 = _moves_lines(_panel_moves(moves_map, p["name"], side, own_moves))
             dlg(1, f"{{\\pos({_PANEL_TEXT_X},{y + 62})\\fs22\\1c&HC8D8D8&}}{_ass_escape(line1)}")
             dlg(1, f"{{\\pos({_PANEL_TEXT_X},{y + 88})\\fs22\\1c&HC8D8D8&}}{_ass_escape(line2)}")
 
@@ -471,12 +504,14 @@ def _panel_dialogues(start: float, end: float, state: dict | None,
     return lines
 
 
-def build_panel_events(states: list, moments: list, video_end: float) -> list:
+def build_panel_events(states: list, moments: list, video_end: float,
+                       own_moves: dict | None = None) -> list:
     """戦況スナップショットと瞬間ログから、時刻同期パネルのDialogue行を生成する。
 
     states / moments の時刻をキーフレームとして、各区間のパネル内容を
     まとめて描画する。技表示（技:xx/?/?/?）は瞬間ログから導出し、
     技が画面に映った時刻で ? が埋まる。
+    own_moves（自分の型の技）があれば、自分のポケモンは登場した時点で登録した技を出す。
     """
     if not states:
         return []
@@ -491,7 +526,7 @@ def build_panel_events(states: list, moments: list, video_end: float) -> list:
                 state = s
             else:
                 break
-        dialogues += _panel_dialogues(t, end, state, _moves_by_pokemon(moments, t))
+        dialogues += _panel_dialogues(t, end, state, _moves_by_pokemon(moments, t), own_moves)
     return dialogues
 
 
@@ -881,8 +916,13 @@ def main(argv=None) -> int:
         ass_path = render_dir / "commentary.ass"
         states = load_states(render_dir)
         moments = load_timeline(render_dir)
+        info_path = render_dir / "render_info.json"
+        render_info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
+        own_moves = load_own_moves(render_dir, render_info.get("video"))
+        if own_moves:
+            logger.info("自分の型の技をパネルに表示: %s", " / ".join(own_moves))
         panel_events = build_panel_events(states, moments,
-                                          video_dur or track_end)
+                                          video_dur or track_end, own_moves)
         build_ass(final_schedule, ass_path, panel_events)
         logger.info("実況字幕を生成: %s（字幕%d件・パネル状態%d件・技ログ%d件）",
                     ass_path, len(final_schedule), len(states), len(moments))

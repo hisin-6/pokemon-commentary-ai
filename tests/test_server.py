@@ -1433,3 +1433,23 @@ class TestScriptEndpoint:
         with patch.object(server_module.bedrock_script, "invoke_model", return_value=mock_bedrock_response):
             resp = client.post("/api/script", json=self._selection_payload())
         assert resp.status_code == 200
+
+
+class TestSpeechLengthRule:
+    """実況文の長さの指示（2026-12-14）。"""
+
+    def test_limit_from_battle_state(self):
+        from src.api.server import _speech_length_rule
+        rule = _speech_length_rule({"speech_char_limit": 27})
+        assert "27文字以内" in rule and "1文" in rule
+
+    def test_default_without_limit(self):
+        from src.api.server import _speech_length_rule
+        assert _speech_length_rule({}) == "- 【実況】に実況文を1〜2文で書く"
+        assert _speech_length_rule(None) == "- 【実況】に実況文を1〜2文で書く"
+
+    def test_prompt_uses_limit(self):
+        prompt = _build_vision_prompt({"event_type": "move_single"}, [], {"speech_char_limit": 20},
+                                      has_image=False)
+        assert "20文字以内" in prompt
+        assert "1〜2文で書く" not in prompt

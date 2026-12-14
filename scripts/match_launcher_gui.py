@@ -22,6 +22,12 @@
     動画化（スキャンから）＝スキャン結果が無い → DB記録→パス1を続けて予約する
     動画化（要再スキャン）＝スキャンがコードより古い → スキャンし直すか、そのまま作るか選ぶ
     （DB記録が失敗したら、続けて予約したパス1は動かさない）
+- フィラー試し／フィラー作成（パス1.5・2026-12-14）: 選んだ試合の無言区間を埋めるフィラーを作る。
+    試し＝文面をログに出すだけ（fillers.jsonl も音声も作らない）／作成＝本番（音声も作る）。
+    Bedrockは毎回ちがう文面になるので、試しで見た文面と本番は別物。作ったら必ずネタバレ検査
+- ネタバレ検査／合成（パス2）（2026-12-14）: WSL の python3 で check_spoilers.py ／
+    render_commentary_video.py --layout biim を動かす（ffmpeg と字幕フォントが WSL 前提のため wsl.exe 経由）。
+    合成はネタバレ検査を先に回し、先読み疑いが出たら合成しない
 - 止める: 実行中の処理を子プロセスごと止め、待ち行列も空にする
 - 設定（動画フォルダ・EC2のURL・音声合成エンジン）はユーザーのホームの
   .aituber_match_launcher.json に保存する（リポジトリには置かない）
@@ -129,6 +135,10 @@ class MatchLauncherApp:
         self.render_btn_var = tk.StringVar(value="動画化（パス1）")
         ttk.Button(row, textvariable=self.render_btn_var, width=22,
                    command=self._render_selected).pack(side="left")
+        ttk.Button(row, text="フィラー試し", command=lambda: self._gap_selected(dry_run=True)).pack(side="left", padx=(4, 0))
+        ttk.Button(row, text="フィラー作成", command=lambda: self._gap_selected(dry_run=False)).pack(side="left", padx=(4, 0))
+        ttk.Button(row, text="ネタバレ検査", command=self._spoiler_selected).pack(side="left", padx=(4, 0))
+        ttk.Button(row, text="合成（パス2）", command=self._compose_selected).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="フォルダを開く", command=self._open_folder).pack(side="left", padx=4)
         ttk.Button(row, text="止める", command=self._stop).pack(side="right")
         self.job_var = tk.StringVar(value="待機中")
@@ -242,6 +252,76 @@ class MatchLauncherApp:
             self._enqueue(f"DB記録 {s.stem}", core.record_only_cmd(sys.executable, s.video, self.settings))
         self._enqueue(f"動画化 {s.stem}", core.from_scan_cmd(sys.executable, s.stem, self.settings),
                       needs_prev=rescan)
+
+    def _gap_selected(self, dry_run: bool) -> None:
+        """パス1.5（フィラー生成・2026-12-14）。試し＝文面をログに出すだけ（fillers.jsonl を書かない）。"""
+        title = "フィラー試し" if dry_run else "フィラー作成"
+        targets = self._selected()
+        if len(targets) != 1:
+            messagebox.showinfo(title, "試合を1つ選んでください")
+            return
+        s = targets[0]
+        self._save_settings()
+        render_dir = core.find_render_dir(s.stem)
+        if not (render_dir / "manifest.jsonl").exists():
+            messagebox.showwarning(title, f"{s.stem} はまだパス1をしていません。先に動画化（パス1）を回してください。")
+            return
+        if not self.settings["ec2_url"]:
+            messagebox.showwarning(title, "EC2のURLが空です。フィラーはBedrockで作るのでURLを入れてください。")
+            return
+        if not dry_run:
+            engine = core.render_tts_engine(render_dir)
+            if engine == "sbv2" and not core.sbv2_running():
+                messagebox.showwarning(title, "パス1はSBV2の声で作っています。「SBV2起動」を押して、"
+                                       "起動を待ってからもう一度押してください。")
+                return
+            if engine != "sbv2" and not messagebox.askyesno(
+                    title, f"パス1の音声合成エンジンは {engine} です。そのサーバーは起動していますか？"):
+                return
+            if (render_dir / "fillers.jsonl").exists() and not messagebox.askyesno(
+                    title, "フィラーはもう作ってあります。作り直すと今のフィラーは消えます"
+                    "（Bedrockは毎回ちがう文面になります）。続けますか？"):
+                return
+        self._enqueue(f"{title} {s.stem}", core.gap_commentary_cmd(sys.executable, render_dir, self.settings, dry_run))
+        if not dry_run:
+            self._append_log("[ランチャー] フィラーができたら、パス2の前に必ずネタバレ検査（check_spoilers.py）をしてください")
+
+    def _one_rendered(self, title: str) -> Path | None:
+        targets = self._selected()
+        if len(targets) != 1:
+            messagebox.showinfo(title, "試合を1つ選んでください")
+            return None
+        render_dir = core.find_render_dir(targets[0].stem)
+        if not (render_dir / "manifest.jsonl").exists():
+            messagebox.showwarning(title, f"{targets[0].stem} はまだパス1をしていません。")
+            return None
+        return render_dir
+
+    def _spoiler_selected(self) -> None:
+        """ネタバレ検査（2026-12-14）。WSLで check_spoilers.py を動かし、タイムラインをログに出す。"""
+        render_dir = self._one_rendered("ネタバレ検査")
+        if render_dir is None:
+            return
+        self._enqueue(f"ネタバレ検査 {render_dir.name}", core.spoiler_check_cmd(render_dir))
+        self._append_log("[ランチャー] 技名の先読みは自動で見ます。気絶・勝敗の先取りはログのタイムラインを目で確認してください")
+
+    def _compose_selected(self) -> None:
+        """パス2（biim風合成・2026-12-14）。ネタバレ検査を先に回し、通ったときだけ合成する。"""
+        title = "合成（パス2）"
+        render_dir = self._one_rendered(title)
+        if render_dir is None:
+            return
+        if not (render_dir / "fillers.jsonl").exists() and not messagebox.askyesno(
+                title, "フィラー（パス1.5）がまだです。フィラー無しで合成しますか？"):
+            return
+        if any(render_dir.glob("*_commentary_biim.mp4")) and not messagebox.askyesno(
+                title, "合成した動画がもうあります。作り直しますか？（上書きします・5分ほど）"):
+            return
+        if (render_dir / "fillers.jsonl").exists():
+            self._enqueue(f"ネタバレ検査 {render_dir.name}", core.spoiler_check_cmd(render_dir))
+            self._enqueue(f"合成 {render_dir.name}", core.compose_cmd(render_dir), needs_prev=True)
+        else:
+            self._enqueue(f"合成 {render_dir.name}", core.compose_cmd(render_dir))
 
     def _read_ratings(self) -> None:
         targets = self._selected()

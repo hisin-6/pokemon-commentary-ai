@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import sys
 import urllib.request
@@ -235,6 +236,60 @@ def from_scan_cmd(python: str, stem: str, settings: dict) -> list[str]:
     return cmd
 
 
+def gap_commentary_cmd(python: str, render_dir: Path, settings: dict, dry_run: bool) -> list[str]:
+    """パス1.5（無言区間のフィラー生成・2026-12-14）。dry_run=True は文面を出すだけで
+    fillers.jsonl を書かない（音声合成もしない）。persona はパス1と同じ設定値を使う。"""
+    try:
+        rel = render_dir.relative_to(PROJECT_ROOT)
+    except ValueError:
+        rel = render_dir
+    cmd = [python, "scripts/generate_gap_commentary.py", str(rel),
+           "--ec2-url", settings.get("ec2_url", ""),
+           "--persona", settings.get("persona", "neutral")]
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd
+
+
+def to_wsl_path(path: Path | str) -> str:
+    """Windows のパス（C:\\Users\\...）を WSL から見えるパス（/mnt/c/Users/...）にする。"""
+    raw = str(path).replace("\\", "/")
+    if len(raw) >= 2 and raw[1] == ":":
+        return f"/mnt/{raw[0].lower()}{raw[2:]}"
+    return raw
+
+
+def wsl_python_cmd(script: str, args: list[str], root: Path = PROJECT_ROOT) -> list[str]:
+    """WSL の python3 でスクリプトを動かすコマンド（2026-12-14）。パス2は ffmpeg と字幕フォントの
+    指定が WSL 前提なので、Windows のランチャーからは wsl.exe 経由で呼ぶ。
+    --exec でシェルを通さないので、空白の入った動画名もそのまま1つの引数で渡る。"""
+    return ["wsl.exe", "--cd", to_wsl_path(root), "--exec",
+            "env", "PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8",
+            "python3", script, *args]
+
+
+def _rel_posix(render_dir: Path) -> str:
+    try:
+        return render_dir.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return to_wsl_path(render_dir)
+
+
+def spoiler_check_cmd(render_dir: Path) -> list[str]:
+    """ネタバレ検査（check_spoilers.py）。exit 1＝技名の先読み疑いあり。"""
+    return wsl_python_cmd("scripts/check_spoilers.py", [_rel_posix(render_dir)])
+
+
+def compose_cmd(render_dir: Path) -> list[str]:
+    """パス2（biim風合成）。"""
+    return wsl_python_cmd("scripts/render_commentary_video.py", [_rel_posix(render_dir), "--layout", "biim"])
+
+
+def render_tts_engine(render_dir: Path) -> str:
+    """パス1が使った音声合成エンジン（render_info.json の tts_engine・無ければ voicevox）。"""
+    return _read_json(render_dir / "render_info.json").get("tts_engine", "voicevox")
+
+
 def team_preview_cmd(python: str, status: MatchStatus) -> list[str]:
     # 入力済みならそのフォルダ、まだなら解析用フォルダに保存する（戦況DBにすぐ反映され、
     # --from-scan でも使われる）
@@ -306,11 +361,17 @@ _SUMMARY_LOG_KEYS = (
     "WARNING", "ERROR", "Traceback", "Error", "エラー",
     "[DB記録のみ]", "[戦況ウェアハウス]", "[スキャン結果", "[レンダ]", "[ターン]",
     "[技ログ] 検出", "[気絶", "バトル開始", "battle_end", "=== ", "[レート]",
+    "無言区間", "フィラー", "dry-run", "破棄",
+    # ネタバレ検査（タイムライン全部）・パス2
+    " EV ", " ★F ", " 📺 ", "先読み", "⚠", "→ ", "fillers.jsonl",
+    "実況 ", "スケジュール", "実況トラック", "字幕", "吹き出し", "合成完了", "ffmpegが失敗",
 )
+# パス1.5 が出すフィラーの文面の行（「  123.4s（2分03秒）  文面」）
+_FILLER_LINE_RE = re.compile(r"^\s+\d+\.\ds")
 
 
 def is_summary_line(line: str) -> bool:
-    return any(key in line for key in _SUMMARY_LOG_KEYS)
+    return any(key in line for key in _SUMMARY_LOG_KEYS) or bool(_FILLER_LINE_RE.match(line))
 
 
 # ── 試合の中身（2026-12-10）────────────────────────────────────────

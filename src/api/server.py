@@ -195,6 +195,17 @@ def _count_alive(field_bench_str: str) -> int | None:
     return alive
 
 
+def _speech_length_rule(battle_state: dict) -> str:
+    """実況文の長さの指示（2026-12-14）。動画モードの後付け生成では、次の出来事までの
+    秒数から文字数の上限（speech_char_limit）が来る。長いと実況が後ろへずれ込み、
+    次の技の実況が遅れるため。上限が無ければ従来どおり1〜2文。"""
+    limit = (battle_state or {}).get("speech_char_limit")
+    if isinstance(limit, int) and limit > 0:
+        return (f"- 【実況】に実況文を1文・{limit}文字以内で書く（次の出来事まで時間が短いため。"
+                "いちばん大事な結果だけを短く言い切ること）")
+    return "- 【実況】に実況文を1〜2文で書く"
+
+
 def _build_vision_prompt(context: dict, history: list[str], battle_state: dict,
                           has_image: bool = True) -> str:
     """Bedrock に送るプロンプトを組み立てる。
@@ -353,7 +364,7 @@ def _build_vision_prompt(context: dict, history: list[str], battle_state: dict,
         "- 「了解しました/いたしました」「担当させていただきます」「スタンバイ完了」等、",
         "  言い回しを問わず指示への相槌・確認・自己紹介・準備完了報告は絶対に書かない。",
         "  設定の復唱もしない。【状況】【実況】の中身以外は一切出力しないこと",
-        "- 【実況】に実況文を1〜2文で書く",
+        _speech_length_rule(battle_state),
         "- 必ず下記の情報にあるポケモン名・HP のみを使う（創作禁止）",
         "- 「2回連続」「○ターン目」等の回数・連続性を表す数字は、下記の情報（技ログ・"
         "ターン数）から明確に数えられる場合のみ使う。技ログに1件しか記録が無いのに"

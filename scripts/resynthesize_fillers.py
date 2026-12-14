@@ -15,6 +15,8 @@ Bedrockは呼ばない（差し替え後の文言は呼び出し側で確定済�
 - --edit は複数回指定できる（SEQ=新文言）
 - 対象seqのwav（wav/fNNNN_filler.wav）を上書きし、fillers.jsonlのcommentary/durationを更新する
 - event_time・wavパス・他の行はそのまま
+- --target manifest で本編の実況（manifest.jsonl）の行も同じように直せる（2026-12-14）。
+  ⚠️ 本編の行を直したら、フィラーの配置が音声の長さで変わるので、パス1.5より前に直すこと
 """
 
 from __future__ import annotations
@@ -67,10 +69,12 @@ def main(argv=None) -> int:
                         help="省略時はrender_info.jsonの値")
     parser.add_argument("--sbv2-url", default=None,
                         help="SBV2サーバーのURL（既定 http://localhost:5100）")
+    parser.add_argument("--target", choices=("fillers", "manifest"), default="fillers",
+                        help="直すファイル（fillers=フィラー・manifest=本編の実況）")
     args = parser.parse_args(argv)
 
     render_dir = Path(args.render_dir)
-    fillers_path = render_dir / "fillers.jsonl"
+    fillers_path = render_dir / f"{args.target}.jsonl"
     if not fillers_path.exists():
         print(f"エラー: {fillers_path} が見つかりません", file=sys.stderr)
         return 1
@@ -85,7 +89,7 @@ def main(argv=None) -> int:
     by_seq = {r["seq"]: r for r in rows}
     missing = [seq for seq in edits if seq not in by_seq]
     if missing:
-        print(f"エラー: seq {missing} が fillers.jsonl に存在しません", file=sys.stderr)
+        print(f"エラー: seq {missing} が {fillers_path.name} に存在しません", file=sys.stderr)
         return 1
 
     tts_kwargs = {"voicevox_url": args.voicevox_url, "speaker": speaker}
@@ -97,7 +101,8 @@ def main(argv=None) -> int:
     for seq, new_text in edits.items():
         row = by_seq[seq]
         old_text = row["commentary"]
-        wav_bytes = generate_wav_for_event(client, new_text, "filler")
+        event_type = row.get("event_type", "filler") if args.target == "manifest" else "filler"
+        wav_bytes = generate_wav_for_event(client, new_text, event_type)
         wav_path = wav_dir / Path(row["wav"]).name
         wav_path.write_bytes(wav_bytes)
         row["commentary"] = new_text

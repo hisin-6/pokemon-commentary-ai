@@ -5215,6 +5215,80 @@ class Pipeline:
     # 確定するので、先に始めた密集OCRが読んだ最初の技はこの幅に入る
     _REDUNDANT_MOVE_USED_SEC = 5.0
 
+
+    # ── 後付け生成の実況の重なり対策（2026-12-14・実機 2026-12-09 16-56-13）────────────
+    # まもる系の技（自分を守る技）。「守る技を使ったことはもう実況した」かを見るのに使う
+    _PROTECT_MOVE_NAMES = ("まもる", "みきり", "キングシールド", "ニードルガード", "トーチカ",
+                           "ブロッキング", "スレッドトラップ", "かえんのまもり", "ダイウォール",
+                           "たたみがえし")
+    _PROTECTED_HINT_RE = re.compile(
+        r'([^（\s/]+)（(?:自分側|相手側)）は攻撃から身を守った＝この技は防がれた')
+    # move_single で HP0% を観測した相手について、この秒数以内に気絶イベントが続くなら
+    # 「倒れた」は気絶イベントの実況に任せる（12-13から気絶は「たおれた」メッセージの
+    # 時点で実況するので、技の時点で言うと画面より早い）
+    _FAINT_DEFER_WINDOW_SEC = 20.0
+    # 実況の長さの上限: 次のイベントまでの秒数 × 話す速さ（SBV2の実測 約5.5文字/秒を
+    # 少し控えめにした値）。この秒数より間が空いていれば上限を付けない
+    _SPEECH_CHARS_PER_SEC = 5.0
+    _SPEECH_MIN_CHARS = 15
+    _SPEECH_LIMIT_MAX_GAP_SEC = 14.0
+
+    @classmethod
+    def _protect_user_name(cls, ev: dict) -> str | None:
+        """move_single がまもる系の技なら使ったポケモンの名前を返す（move_focus から読む）。"""
+        focus = (ev.get("game_state") or {}).get("move_focus") or ""
+        for move in cls._PROTECT_MOVE_NAMES:
+            suffix = "の" + move
+            if focus.endswith(suffix):
+                return focus[: -len(suffix)].split("の")[-1] or None
+        return None
+
+    @classmethod
+    def _blocked_only_protectors(cls, target_hint: str) -> set[str] | None:
+        """対象ヒントが「まもるで防がれた」だけ（HP変化・状態異常・ひるみ等が何も無い）なら、
+        守ったポケモンの名前を返す。ほかの情報があれば None。"""
+        range_texts = set(cls._MOVE_RANGE_HINT_TEXT.values())
+        parts = [part for part in target_hint.split(" / ") if part and part not in range_texts]
+        protectors = set()
+        for part in parts:
+            m = cls._PROTECTED_HINT_RE.fullmatch(part)
+            if not m:
+                return None
+            protectors.add(m.group(1))
+        return protectors or None
+
+    @classmethod
+    def _faint_event_follows(cls, events: list[dict], i: int, name: str) -> bool:
+        """events[i] の直後（_FAINT_DEFER_WINDOW_SEC 以内）に name の気絶イベントがあるか。"""
+        start = events[i]["event_time"]
+        for nxt in events[i + 1:]:
+            if nxt["event_time"] - start > cls._FAINT_DEFER_WINDOW_SEC:
+                break
+            if nxt["event_type"] != "faint":
+                continue
+            ctx = nxt.get("battle_context") or {}
+            bench = " / ".join([ctx.get("player_bench", ""), ctx.get("opponent_bench", "")])
+            focus = (nxt.get("game_state") or {}).get("faint_focus") or ""
+            if f"{name}(ひんし)" in bench or name in focus:
+                return True
+        return False
+
+    @classmethod
+    def _speech_char_limit(cls, events: list[dict], i: int) -> int | None:
+        """次のイベントまでの間が短いとき、実況文の文字数の上限を返す（長いと後ろへずれ込み、
+        次の出来事の実況が遅れるため）。間が十分あれば None。試合終了には付けない。"""
+        ev = events[i]
+        if ev["event_type"] == "battle_end":
+            return None
+        for nxt in events[i + 1:]:
+            gap = nxt["event_time"] - ev["event_time"]
+            if gap <= 0:
+                continue
+            if gap >= cls._SPEECH_LIMIT_MAX_GAP_SEC:
+                return None
+            return max(cls._SPEECH_MIN_CHARS, int(gap * cls._SPEECH_CHARS_PER_SEC))
+        return None
+
     @classmethod
     def _is_redundant_move_used(cls, events: list[dict], i: int) -> bool:
         """events[i] が、直前の同じターンの技の実況（move_single）と同じことを言うだけの
@@ -5344,9 +5418,16 @@ class Pipeline:
         # faintイベントが「初耳」の体で同じ気絶をもう一度報告してしまう。
         already_narrated_deaths: set[str] = set()
         final_faints_merged = self._merge_final_faints_into_battle_end(self._pending_render_events)
+        # まもる系の技を使ったことを実況した (名前, ターン)（2026-12-14）
+        protect_narrated: set[tuple[str, object]] = set()
         for i, ev in enumerate(self._pending_render_events):
+            skip_blocked = False
             # 技の対象ヒント（2026-08-15）: 技の直後の観測から対象を逆引きして注入
             if ev["event_type"] == "move_single":
+                protect_user = self._protect_user_name(ev)
+                if protect_user:
+                    protect_narrated.add(
+                        (protect_user, (ev.get("battle_context") or {}).get("turn")))
                 window_end = self._move_target_window_end(self._pending_render_events, i)
                 move_range = (ev.get("battle_context") or {}).get("move_range_hint")
                 target_hint = self._compute_move_target_hint(
@@ -5358,9 +5439,40 @@ class Pipeline:
                     if ev.get("render_context") is not None:
                         # manifest.jsonlで実機確認できるようにする（他ヒントと同パターン）
                         ev["render_context"]["move_target_hint"] = target_hint
-                    log.info("[対象ヒント] t=%.1fs %s", ev["event_time"], target_hint)
-                    already_narrated_deaths.update(
-                        self._HP_ZERO_HINT_RE.findall(target_hint))
+                    # HP0%を観測した相手: 直後に気絶イベントがあるなら、倒れたことはそちらで
+                    # 伝える（2026-12-14・この技の時点で言うと画面より早い）。無ければ従来どおり
+                    # この実況で伝えたことにする（気絶を一度も実況しない事故を防ぐ）
+                    zero_names = self._HP_ZERO_HINT_RE.findall(target_hint)
+                    deferred = [n for n in zero_names
+                                if self._faint_event_follows(self._pending_render_events, i, n)]
+                    already_narrated_deaths.update(n for n in zero_names if n not in deferred)
+                    if deferred:
+                        names = "・".join(deferred)
+                        target_hint += (
+                            f"（ただし{names}が倒れるのは画面上この実況の後。倒れたことは直後の"
+                            f"気絶の実況で伝えるので、この実況では「倒した」「落ちた」「HPが尽きた」"
+                            f"等とは言わず、大きなダメージが入ったことまでにとどめること）")
+                        ev["battle_context"]["move_target_hint"] = target_hint
+                        if ev.get("render_context") is not None:
+                            ev["render_context"]["move_target_hint"] = target_hint
+                        log.info("[倒れたのは気絶の実況で] t=%.1fs %s", ev["event_time"], names)
+                    # まもるで防がれただけの技（2026-12-14）: 守る技を使ったことをもう実況
+                    # していれば、この技の実況は作らない（同じターンにまもるの話を何度もして
+                    # 実況が後ろへずれ込むため）。ほかの結果もある技は「防いだことは短く」と添える
+                    # （守る技そのものの実況は対象外。観測窓に自分の「身を守った」が入るため）
+                    turn = (ev.get("battle_context") or {}).get("turn")
+                    blocked_only = None if protect_user else self._blocked_only_protectors(target_hint)
+                    protectors = set() if protect_user else set(self._PROTECTED_HINT_RE.findall(target_hint))
+                    if blocked_only and all((n, turn) in protect_narrated for n in blocked_only):
+                        skip_blocked = True
+                    elif protectors and any((n, turn) in protect_narrated for n in protectors):
+                        target_hint += (
+                            "（※守る技を使ったことは既に実況済み。防いだことは短く触れる程度にし、"
+                            "それ以外の結果を中心に実況すること）")
+                        ev["battle_context"]["move_target_hint"] = target_hint
+                        if ev.get("render_context") is not None:
+                            ev["render_context"]["move_target_hint"] = target_hint
+                    protect_narrated |= {(n, turn) for n in protectors}
                     # まもる/命中失敗による追加効果の無効化ヒント（2026-08-27新設）:
                     # move_effect_hintは技の一般的な効果説明（PokeAPI由来の静的テキスト）
                     # で、「使うと反動で自分の特攻ががくっとさがる」等の追加効果・反動が
@@ -5541,6 +5653,17 @@ class Pipeline:
                 log.info("[最後の気絶を試合終了に統合] t=%.1fs %s は試合終了の実況で伝えるため実況生成をスキップ",
                          ev["event_time"], (ev.get("game_state") or {}).get("faint_focus"))
                 continue
+            if skip_blocked:
+                log.info("[防がれただけの技をスキップ] t=%.1fs 守る技は実況済みで、ほかの結果も無いため"
+                         "実況生成をスキップ", ev["event_time"])
+                continue
+            # 実況の長さの上限（2026-12-14）: 次のイベントまでが短ければ文字数を絞る
+            char_limit = self._speech_char_limit(self._pending_render_events, i)
+            if char_limit is not None:
+                ev["battle_context"] = dict(ev.get("battle_context") or {})
+                ev["battle_context"]["speech_char_limit"] = char_limit
+                if ev.get("render_context") is not None:
+                    ev["render_context"]["speech_char_limit"] = char_limit
             if self._is_redundant_move_used(self._pending_render_events, i):
                 log.info("[move_used重複スキップ] t=%.1fs 同じターンの技の実況が直前にあり、"
                          "交代の新情報も無いため実況生成をスキップ", ev["event_time"])
