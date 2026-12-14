@@ -101,6 +101,13 @@
 「予測→回収」演出は別パス（上記パス1.6・`scripts/generate_predictions.py`）が担当する。
 詳細な設計判断の経緯: `docs/design/prediction-payoff-commentary-idea.md`。
 
+**2026-12-14更新（neutral）**: 「実況が硬い」fbで、neutralの口調を「友達と観戦しているような
+話し言葉＋気持ち・反応多め・ですます調なし（冒頭の挨拶だけ例外）」に変更。口調の指示は
+`server.py`の`_NEUTRAL_CHARACTER_INTRO_LINES`1か所に集約し、本編・フィラー・予測・回収の全プロンプトが
+これを使う（以前はコピペで、フィラーだけ指示が古くですます調になっていた）。Phi-3用は
+`kurepi_persona.NEUTRAL_CHARACTER_INTRO`と手動同期。反応語（うわっ・よしっ等）は「毎回は入れず・
+同じ語を続けない」制約付き（過去の「あ、あ」fbの再発防止）
+
 ## プロンプトのデバッグログ（2026-08-21新設）
 
 RAGヒント（`move_effect_hint`/`move_target_hint`/`condition_hint`等）が実際にLLMへ

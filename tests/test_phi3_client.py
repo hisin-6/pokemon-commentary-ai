@@ -300,8 +300,8 @@ class TestPersonaSwitch:
         同じ文言でNEUTRAL_CHARACTER_INTROに配線）。"""
         client = Phi3Client(persona="neutral")
         prompt = client._build_prompt({"event_type": "move_used", "status": "なし"}, None, None)
-        assert "丁寧な言い切りだけに偏らず" in prompt
-        assert "毎回同じ文末パターンで終わらせないこと" in prompt
+        assert "「です」「ます」の丁寧語は使わない" in prompt
+        assert "毎回同じ文末で終わらせないこと" in prompt
 
     def test_neutral_persona_still_contains_output_rules(self):
         """SLANG_GLOSSARY_LINES/OUTPUT_RULES_LINESはキャラ非依存のため両ペルソナで

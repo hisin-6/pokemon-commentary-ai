@@ -510,9 +510,11 @@ class TestBuildVisionPrompt:
         名乗り・自称のキャラ付け禁止（neutral運用の方針）自体は引き続き維持する。"""
         prompt = _build_vision_prompt(
             self._context(persona="neutral"), [], self._battle_state())
-        assert "丁寧な言い切りだけに偏らず" in prompt
-        assert "毎回同じ文末パターンで終わらせないこと" in prompt
-        assert "決まってほしいね" in prompt  # 更新後のNEUTRAL_TONE_EXAMPLES
+        # 2026-12-14: 「実況が硬い」fbで、ですます調をやめて友達と観戦するような話し言葉に
+        assert "「です」「ます」の丁寧語は使わない" in prompt
+        assert "毎回同じ文末で終わらせないこと" in prompt
+        assert "気持ちを素直に言葉にすること" in prompt.replace("\n", "")
+        assert "これ通ったらでかいぞ" in prompt  # 更新後のNEUTRAL_TONE_EXAMPLES
         assert "自己紹介・名乗り・一人称のキャラ付けはしないこと" in prompt
 
     def test_persona_missing_defaults_to_kurepi(self):
@@ -1145,8 +1147,8 @@ class TestBuildPayoffPrompt:
         ここには反映されていなかった（実機2026-08-28_22-11-26で発見）。"""
         prompt = _build_payoff_prompt("予想", hit=True, outcome_summary="結果",
                                        payoff_time=123.4, persona="neutral")
-        assert "丁寧な言い切りだけに偏らず" in prompt
-        assert "毎回同じ文末パターンで終わらせないこと" in prompt
+        assert "「です」「ます」の丁寧語は使わない" in prompt
+        assert "毎回同じ文末で終わらせないこと" in prompt
 
 
 class TestBuildSelectionPredictionPrompt:
@@ -1179,8 +1181,8 @@ class TestBuildSelectionPredictionPrompt:
         ここには反映されていなかった（実機2026-08-28_22-11-26で発見）。"""
         prompt = _build_selection_prediction_prompt(
             "相手の構築: リザードン", predict_time=1.5, persona="neutral")
-        assert "丁寧な言い切りだけに偏らず" in prompt
-        assert "毎回同じ文末パターンで終わらせないこと" in prompt
+        assert "「です」「ます」の丁寧語は使わない" in prompt
+        assert "毎回同じ文末で終わらせないこと" in prompt
 
 
 class TestGapFillerCount:
@@ -1453,3 +1455,14 @@ class TestSpeechLengthRule:
                                       has_image=False)
         assert "20文字以内" in prompt
         assert "1〜2文で書く" not in prompt
+
+
+
+def test_neutral_filler_prompt_uses_same_casual_tone():
+    """2026-12-14: フィラー（_build_script_prompt）も本編と同じ口調の指示を使う
+    （以前はフィラーだけ「タメ口も混ぜて」の指示が無く、ですます調になりがちだった）。"""
+    from src.api.server import _NEUTRAL_CHARACTER_INTRO_LINES
+    payload = _valid_script_payload()
+    prompt = _build_script_prompt(payload["gap"], payload["events"], persona="neutral")
+    for line in _NEUTRAL_CHARACTER_INTRO_LINES:
+        assert line in prompt
