@@ -120,6 +120,22 @@ class TestRenderSink:
         assert json.loads(lines[0])["side"] == "自分"
         assert "side" not in json.loads(lines[1])
 
+    def test_annotate_moment_nearest_within_tolerance(self, tmp_path):
+        """一番近い技の瞬間ログに結果を書き足す。離れすぎていれば何もしない（2026-12-16）。"""
+        sink = RenderSink(tmp_path)
+        sink.add_moment(166.0, "move", "T1:フシギバナのヘドロばくだん", side="相手")
+        sink.add_moment(166.9, "move", "T1:バクフーンのふんか", side="相手")
+        assert sink.annotate_moment(166.6, "防がれた") is True
+        assert sink.annotate_moment(300.0, "とどかない") is False
+        lines = [json.loads(line) for line in
+                 (tmp_path / "timeline.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert "result" not in lines[0]
+        assert lines[1]["result"] == "防がれた"
+        assert lines[1]["side"] == "相手"
+
+    def test_annotate_moment_without_timeline(self, tmp_path):
+        assert RenderSink(tmp_path).annotate_moment(1.0, "x") is False
+
     def test_rerun_clears_previous_materials(self, tmp_path):
         """同じ出力先での再実行は前回のmanifest・wav・fillers・timelineをクリアする
         （追記のままだと新旧混在＋連番WAV同名衝突が起きる・2026-07-14実発生）。"""
@@ -1017,6 +1033,25 @@ class TestPosthocOverlapFixes:
         # ふんか（ボーマンダに被弾あり）は残し、防いだことは短く、と添える
         funka = calls[1][2]["move_target_hint"]
         assert "100%→80%" in funka and "既に実況済み" in funka
+
+    def test_blocked_only_move_result_is_written_to_timeline(self, tmp_path, monkeypatch):
+        """実況を作らない代わりに、防がれたことを瞬間ログに書き足す（2026-12-16・
+        フィラーがヘドロばくだんを「ボーマンダが食らった」と推測した対策）。"""
+        p = self._make_pipeline(tmp_path)
+        self._setup_protect(p)
+        p._render_sink.add_moment(154.3, "move", "T1:バクフーンのふんか", side="相手")
+        p._render_sink.add_moment(166.6, "move", "T1:フシギバナのヘドロばくだん", side="相手")
+        p._pending_render_events = [
+            self._ev(142.5, "move_single", {"turn": 1}, {"move_focus": "アシレーヌのまもる"}),
+            self._ev(154.3, "move_single", {"turn": 1, "move_range_hint": "相手全体"},
+                     {"move_focus": "相手のバクフーンのふんか"}),
+            self._ev(166.6, "move_single", {"turn": 1}, {"move_focus": "相手のフシギバナのヘドロばくだん"}),
+        ]
+        self._run(p, monkeypatch)
+        moments = [json.loads(line) for line in
+                   (tmp_path / "timeline.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert "result" not in moments[0]   # 実況したふんかには書かない
+        assert moments[1]["result"] == "アシレーヌが守る技で防いだ（どのポケモンにもダメージなし）"
 
     def test_first_blocked_move_is_kept_when_protect_itself_was_not_seen(self, tmp_path, monkeypatch):
         """まもるの技そのものを読み逃した場合、最初に防がれた技は実況する（まもるの話が0回にならない）。"""

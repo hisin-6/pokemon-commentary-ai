@@ -5422,6 +5422,7 @@ class Pipeline:
         protect_narrated: set[tuple[str, object]] = set()
         for i, ev in enumerate(self._pending_render_events):
             skip_blocked = False
+            blocked_names: set[str] = set()
             # 技の対象ヒント（2026-08-15）: 技の直後の観測から対象を逆引きして注入
             if ev["event_type"] == "move_single":
                 protect_user = self._protect_user_name(ev)
@@ -5465,6 +5466,7 @@ class Pipeline:
                     protectors = set() if protect_user else set(self._PROTECTED_HINT_RE.findall(target_hint))
                     if blocked_only and all((n, turn) in protect_narrated for n in blocked_only):
                         skip_blocked = True
+                        blocked_names = blocked_only
                     elif protectors and any((n, turn) in protect_narrated for n in protectors):
                         target_hint += (
                             "（※守る技を使ったことは既に実況済み。防いだことは短く触れる程度にし、"
@@ -5656,6 +5658,13 @@ class Pipeline:
             if skip_blocked:
                 log.info("[防がれただけの技をスキップ] t=%.1fs 守る技は実況済みで、ほかの結果も無いため"
                          "実況生成をスキップ", ev["event_time"])
+                # 実況を作らない代わりに、防がれたことを瞬間ログに残してフィラーに伝える
+                # （2026-12-16: 技名だけだとフィラーが当たった相手を推測で決めていた）
+                sink = getattr(self, "_render_sink", None)  # テストは部分構築のPipelineで呼ぶ
+                if sink is not None:
+                    sink.annotate_moment(
+                        ev["event_time"],
+                        f"{'・'.join(sorted(blocked_names))}が守る技で防いだ（どのポケモンにもダメージなし）")
                 continue
             # 実況の長さの上限（2026-12-14）: 次のイベントまでが短ければ文字数を絞る
             char_limit = self._speech_char_limit(self._pending_render_events, i)

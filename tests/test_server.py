@@ -1466,3 +1466,79 @@ def test_neutral_filler_prompt_uses_same_casual_tone():
     prompt = _build_script_prompt(payload["gap"], payload["events"], persona="neutral")
     for line in _NEUTRAL_CHARACTER_INTRO_LINES:
         assert line in prompt
+
+
+class TestSpokenWording:
+    """実況を話し言葉にするルールと後処理（2026-12-16・16-56-13の「まだ硬い」fb）。"""
+
+    def test_vision_prompt_has_spoken_wording_rules(self):
+        from src.api.server import _SPOKEN_WORDING_LINES
+        prompt = _build_vision_prompt({"event_type": "move_used"}, [], {}, has_image=False)
+        for line in _SPOKEN_WORDING_LINES[1:]:
+            assert line in prompt
+
+    def test_filler_prompt_has_spoken_wording_rules(self):
+        from src.api.server import _SPOKEN_WORDING_LINES
+        payload = _valid_script_payload()
+        prompt = _build_script_prompt(payload["gap"], payload["events"], persona="neutral")
+        for line in _SPOKEN_WORDING_LINES:
+            assert line in prompt
+
+    def test_vision_prompt_shows_last_three_history(self):
+        history = ["一つ目", "二つ目", "三つ目", "四つ目"]
+        prompt = _build_vision_prompt({"event_type": "move_single"}, history, {}, has_image=False)
+        assert "- 一つ目" not in prompt
+        for h in history[1:]:
+            assert f"- {h}" in prompt
+
+    def test_tidy_replaces_slash_between_words(self):
+        from src.api.server import _tidy_spoken_text
+        assert (_tidy_spoken_text("ドラゴン / ひこうの高速アタッカーが覚醒！")
+                == "ドラゴン・ひこうの高速アタッカーが覚醒！")
+        assert _tidy_spoken_text("ほのお/みず") == "ほのお・みず"
+
+    def test_tidy_keeps_number_slash(self):
+        from src.api.server import _tidy_spoken_text
+        assert _tidy_spoken_text("HPは77/172だ") == "HPは77/172だ"
+
+    def test_tidy_replaces_ryoutai(self):
+        from src.api.server import _tidy_spoken_text
+        assert _tidy_spoken_text("おおー！両体に広がった！") == "おおー！両方に広がった！"
+
+    def test_tidy_empty(self):
+        from src.api.server import _tidy_spoken_text
+        assert _tidy_spoken_text("") == ""
+
+    def test_script_fillers_are_tidied(self):
+        from src.api.server import _parse_script_fillers
+        fillers = _parse_script_fillers('[{"time": 1.0, "text": "ドラゴン / ひこうだ"}]')
+        assert fillers == [{"time": 1.0, "text": "ドラゴン・ひこうだ"}]
+
+
+class TestMomentResultAndGimmick:
+    """2026-12-16（16-56-13）: 📺の技の結果をフィラーに見せる／使えないギミックに触れない。"""
+
+    def test_moment_result_is_shown(self):
+        payload = _valid_script_payload()
+        gap_start = float(payload["gap"]["start"])
+        moments = [{"time": gap_start - 1, "kind": "move", "text": "T1:フシギバナのヘドロばくだん",
+                    "side": "相手", "result": "アシレーヌが守る技で防いだ（どのポケモンにもダメージなし）"}]
+        prompt = _build_script_prompt(payload["gap"], payload["events"], moments, persona="neutral")
+        assert ("T1:フシギバナのヘドロばくだん → 結果: アシレーヌが守る技で防いだ"
+                "（どのポケモンにもダメージなし）") in prompt
+        assert "結果が付いていない技は" in prompt
+
+    def test_moment_without_result_has_no_arrow(self):
+        payload = _valid_script_payload()
+        gap_start = float(payload["gap"]["start"])
+        moments = [{"time": gap_start - 1, "kind": "move", "text": "T1:バクフーンのふんか"}]
+        prompt = _build_script_prompt(payload["gap"], payload["events"], moments)
+        assert "T1:バクフーンのふんか\n" in prompt
+
+    def test_gimmick_rule_in_both_prompts(self):
+        payload = _valid_script_payload()
+        script = _build_script_prompt(payload["gap"], payload["events"], persona="neutral")
+        vision = _build_vision_prompt({"event_type": "move_used"}, [], {}, has_image=False)
+        for prompt in (script, vision):
+            assert "使えるバトルギミックはメガシンカだけ" in prompt
+        assert "テラスタル・アンコール" not in vision

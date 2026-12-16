@@ -108,6 +108,10 @@ _SLANG_GLOSSARY_LINES = [
 # 根拠に使ってよい・スラングのような言い回し集ではなく事実知識）。
 _DOUBLES_TACTICS_LINES = [
     "【ダブルバトルの技・特性・戦術知識（実況の考察に活用してよい）】",
+    # 2026-12-16: フィラーが「両者ともダイマックスを活用した戦い方に」と話した（16-56-13）。
+    # チャンピオンズで新しいギミックが解禁されたらここを直すこと
+    "- この対戦（ポケモンチャンピオンズ）で使えるバトルギミックはメガシンカだけ。"
+    "ダイマックス・テラスタル・Zワザは使えないので、話題にしないこと",
     "- 技: ねこだまし＝必ずひるませる優先技・いわなだれ＝全体攻撃+ひるみ30%・"
     "こごえるかぜ＝敵2体の素早さ低下・ワイドガード＝全体技を防ぐ・"
     "まもる/みきり＝1ターン攻撃を完全防御・トリックルーム＝5ターン素早さの順番が逆になる",
@@ -167,6 +171,42 @@ _NEUTRAL_TONE_EXAMPLES: list[tuple[str, str]] = [
     ("自分のポケモンのHPが残りわずかになった",
      "えぇ…もうギリギリじゃん、次の一発が怖すぎる…"),
 ]
+
+
+# 2026-12-16: 12-14の口調変更後も「実況がまだ硬い」fb（16-56-13）。実際の文を見ると、
+# ①仕組み側の言葉（「画面が更新待ちか」「ターン行動を決める局面」）②戦況データの
+# 書き方の丸写し（「ドラゴン / ひこうの高速アタッカー」）③決まり文句の使い回し
+# （「数的有利」が2回）④書き言葉（「最小限に抑えられた」「両体」「見どころだ」）の
+# 4つが原因だった。ペルソナに関係なく本編（_build_vision_prompt）・台本
+# （_build_script_prompt）の両方に入れる。
+_SPOKEN_WORDING_LINES = [
+    "【話し言葉にするためのルール】",
+    "- 実況者は試合を観ているだけ。「通信待機中」「画面の更新」「データ」「情報」「コマンド」"
+    "「ターン行動を決める」など、ゲームや実況システムの仕組み側の言葉は使わず、"
+    "ポケモンたちの戦いの中身だけを話すこと",
+    "- 戦況リストの書き方（「タイプ=」「/」「HP:77/172(45%)」等）を実況文に写さない。"
+    "タイプは「ドラゴン・ひこうタイプ」、HPは「半分くらい」「あと少し」のように"
+    "声に出して自然な言い方にする。スラッシュ・矢印・括弧などの記号は実況文に書かない",
+    "- 解説者・新聞のような硬い言葉は話し言葉に言い換える（例: 数的有利→これで3対2！／"
+    "最小限に抑えた→あんまり効いてない／両体→両方・2匹とも／局面→場面／見どころだ→ここ注目！／"
+    "展開していく→どう動くか）",
+    "- 直前の実況で使った言い回し・決まり文句（例: 数的有利・炸裂・いい流れ）は"
+    "繰り返さず、毎回ちがう言い方にすること",
+]
+
+
+def _tidy_spoken_text(text: str) -> str:
+    """LLMの実況文に残った「読み上げると不自然な書き方」を機械的に直す（2026-12-16）。
+
+    プロンプトで禁止しても、戦況リストの「ドラゴン / ひこう」をそのまま写すことが
+    あった（16-56-13のメガシンカ実況）。数字どうしの「/」（HPの77/172等）は
+    意味が変わるので触らない。
+    """
+    if not text:
+        return text
+    text = re.sub(r"(?<=[^\d\s/])\s*/\s*(?=[^\d\s/])", "・", text)
+    text = text.replace("両体", "両方")
+    return text
 
 
 def _now_iso() -> str:
@@ -346,7 +386,7 @@ def _build_vision_prompt(context: dict, history: list[str], battle_state: dict,
         "【ダブルバトルの基本知識】",
         "- 各プレイヤーが2匹ずつ場に出す（合計4匹が同時に戦う）",
         "- 技名（テラクラスター・アストラルビット・フレアドライブ等）はポケモン名ではなく技の名前",
-        "- みがわり・めいそう・テラスタル・アンコール・かなしばりは戦略的な行動",
+        "- みがわり・めいそう・アンコール・かなしばりは戦略的な行動",
         "- いまひとつ・こうかなし・こうかあり・こうかばつぐん はダメージ結果テキスト。"
         "ポケモン名・技名と混同しないこと（実況文にそのまま使わない）",
         "- 【OCRで検出した使用技】に「（バツグン）」の注記がある技は、実際に検出された"
@@ -427,6 +467,7 @@ def _build_vision_prompt(context: dict, history: list[str], battle_state: dict,
         "- 「あ、あ、」のような相槌を毎回の書き出しに使わないこと。実況ごとに書き出し方を"
         "変える（相槌なしで内容から直接入る・ポケモン名から入る・感嘆詞を変える等）",
         "- 鉤括弧（「」）は使わない",
+        *_SPOKEN_WORDING_LINES[1:],
         "- 見出しは【状況】【実況】の全角鍵括弧形式のみを使う（Markdown見出し#は使わない）",
         "- 技の対象（誰に当たったか）が状況情報から確定できない場合、対象ポケモン名を"
         "勝手に決め打ちしないこと（ダブルバトルでは技ログに対象情報が無いことがあるため、"
@@ -570,7 +611,10 @@ def _build_vision_prompt(context: dict, history: list[str], battle_state: dict,
         ]
         lines += [f"- {entry}" for entry in rag_info]
     if history:
-        lines.append(f"直前の実況（繰り返さないこと）: {history[-1]}")
+        # 2026-12-16: 以前は直前1件だけだったため、2つ前の「数的有利」を繰り返した
+        # （pipelineは直近3件を送ってくる）
+        lines.append("直前の実況（内容も言い回しも繰り返さないこと）:")
+        lines += [f"- {h}" for h in history[-3:]]
     lines += [
         "",
         "【口調のイメージ例（この試合とは無関係な架空例・内容は真似しなくてよい）】",
@@ -765,6 +809,8 @@ def _build_script_prompt(gap: dict, events: list, moments: list = None,
                 "",
             ]
         ),
+        *_SPOKEN_WORDING_LINES,
+        "",
         "【書き出しのバリエーション】",
         "- 「あ、あ、」のような相槌を毎回の書き出しに使わないこと。フィラーごとに",
         "  書き出し方を変える（相槌なしで内容から直接入る・ポケモン名から入る・",
@@ -818,6 +864,10 @@ def _build_script_prompt(gap: dict, events: list, moments: list = None,
         ]
     lines += [
         "【タイムライン（時刻順・ここまでに起きた出来事のみ。📺は画面に技が映った瞬間）】",
+        # 2026-12-16: 結果の無い📺の技を「ボーマンダが食らった」と決め打ちした（16-56-13）
+        "※ 📺の技に「→ 結果」が付いていればそれが確定した結果（例: 守る技で防がれた＝"
+        "誰にもダメージなし）。結果が付いていない技は、誰に当たったか・どれだけ効いたかを"
+        "推測で語らないこと（技を使ったことへの反応や、狙いの考察にとどめる）",
         "※ 収録済み実況と重複しない内容にすること。特に「○○が場を離れた」",
         "「○○が効果抜群だった」等、直前のイベント実況（下記の[event_type]付きの行）が",
         "既に伝えた出来事の事実を、同じ情報量のまま言い直さないこと。その出来事に触れる",
@@ -835,7 +885,8 @@ def _build_script_prompt(gap: dict, events: list, moments: list = None,
             # 陣営タグ（2026-07-30〜のtimelineに付与・同名ミラーの視点誤りを防ぐ）
             side = item.get("side")
             side_txt = f"【{side}側】" if side else ""
-            lines.append(f"- 📺{float(item['time']):.1f}秒 画面: {side_txt}{item.get('text', '')}")
+            result_txt = f" → 結果: {item['result']}" if item.get("result") else ""
+            lines.append(f"- 📺{float(item['time']):.1f}秒 画面: {side_txt}{item.get('text', '')}{result_txt}")
             continue
         e = item
         lines.append(f"- {float(e['time']):.1f}秒 [{e.get('event_type', '?')}] {e.get('commentary', '')}")
@@ -1006,7 +1057,7 @@ def _parse_script_fillers(text: str):
         time_val = item.get("time")
         text_val = item.get("text")
         if isinstance(time_val, (int, float)) and isinstance(text_val, str) and text_val.strip():
-            fillers.append({"time": float(time_val), "text": text_val.strip()})
+            fillers.append({"time": float(time_val), "text": _tidy_spoken_text(text_val.strip())})
     return fillers
 
 
@@ -1112,6 +1163,7 @@ def vision():
     stop_reason = result.get("stop_reason")
 
     analysis, commentary = _parse_commentary(raw_text)
+    commentary = _tidy_spoken_text(commentary)
 
     logger.info("Vision分析完了 latency=%dms tokens_in=%s tokens_out=%s stop_reason=%s",
                 latency_ms, usage.get("input_tokens"), usage.get("output_tokens"), stop_reason)

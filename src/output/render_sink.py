@@ -111,6 +111,35 @@ class RenderSink:
             with self._timeline_path.open("a", encoding="utf-8") as fp:
                 fp.write(line + "\n")
 
+    def annotate_moment(self, time: float, result: str, kind: str = "move",
+                        tolerance: float = 1.0) -> bool:
+        """timeline.jsonl の time に一番近い kind の瞬間ログに「結果」を書き足す（2026-12-16）。
+
+        まもるで防がれただけの技は実況を作らない（2026-12-14）ため、台本パス（フィラー）
+        には技名しか伝わらず、誰に当たったかをLLMが推測していた（16-56-13の2分52秒:
+        アシレーヌが守ったヘドロばくだんを「ボーマンダが食らった」と実況）。
+        tolerance 秒以内に該当が無ければ何もせず False を返す。
+        """
+        with self._lock:
+            if not self._timeline_path.exists():
+                return False
+            with self._timeline_path.open(encoding="utf-8") as fp:
+                records = [json.loads(line) for line in fp if line.strip()]
+            best = None
+            for idx, rec in enumerate(records):
+                if rec.get("kind") != kind:
+                    continue
+                diff = abs(float(rec.get("time", 0)) - float(time))
+                if diff <= tolerance and (best is None or diff < best[0]):
+                    best = (diff, idx)
+            if best is None:
+                return False
+            records[best[1]]["result"] = result
+            with self._timeline_path.open("w", encoding="utf-8") as fp:
+                for rec in records:
+                    fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            return True
+
     def add_state(self, time: float, state: dict) -> None:
         """戦況パネル用スナップショットを states.jsonl に追記する（v2b）。
 
