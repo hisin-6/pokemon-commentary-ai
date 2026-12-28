@@ -140,7 +140,14 @@ class MatchLauncherApp:
         ttk.Button(row, text="レート読み取り", command=self._read_ratings).pack(side="left", padx=4)
         ttk.Button(row, text="選出入力", command=self._open_preview).pack(side="left")
         ttk.Button(row, text="試合の中身", command=self._show_detail).pack(side="left", padx=(4, 0))
-        ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=6)
+        ttk.Button(row, text="フォルダを開く", command=self._open_folder).pack(side="left", padx=4)
+        ttk.Button(row, text="止める", command=self._stop).pack(side="right")
+        self.job_var = tk.StringVar(value="待機中")
+        ttk.Label(row, textvariable=self.job_var).pack(side="right", padx=8)
+
+        # 動画化の工程は2段目に置く（1段だと「止める」と実行状況が窓の右にはみ出す）
+        row = ttk.Frame(self.root, padding=(8, 4, 8, 0))
+        row.pack(fill="x")
         self.render_btn_var = tk.StringVar(value="動画化（パス1）")
         ttk.Button(row, textvariable=self.render_btn_var, width=22,
                    command=self._render_selected).pack(side="left")
@@ -149,10 +156,6 @@ class MatchLauncherApp:
         ttk.Button(row, text="フィラー作成", command=lambda: self._gap_selected(dry_run=False)).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="ネタバレ検査", command=self._spoiler_selected).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="合成（パス2）", command=self._compose_selected).pack(side="left", padx=(4, 0))
-        ttk.Button(row, text="フォルダを開く", command=self._open_folder).pack(side="left", padx=4)
-        ttk.Button(row, text="止める", command=self._stop).pack(side="right")
-        self.job_var = tk.StringVar(value="待機中")
-        ttk.Label(row, textvariable=self.job_var).pack(side="right", padx=8)
 
     def _build_log(self) -> None:
         frame = ttk.Frame(self.root, padding=8)
