@@ -253,3 +253,35 @@ def test_summary_log_shows_spoiler_timeline_and_compose():
     assert core.is_summary_line(" ★F  310.0s ドリュウズを倒して")
     assert core.is_summary_line(" EV  275.9s ドリュウズには")
     assert core.is_summary_line("INFO 合成完了: renders/x/x_commentary_biim.mp4")
+
+
+def test_pending_tts_count_and_render_steps(tmp_path):
+    assert core.pending_tts_count(tmp_path) == 0                    # パス1前
+    rows = [{"seq": 1, "tts_pending": True}, {"seq": 2, "duration": 1.2}, {"seq": 3, "tts_pending": True}]
+    (tmp_path / "manifest.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    assert core.pending_tts_count(tmp_path) == 2
+    assert core.render_steps(tmp_path) == ["パス1済（3件）", "音声待ち（2件）"]
+    (tmp_path / "manifest.jsonl").write_text('{"seq": 1, "duration": 1.0}\n', encoding="utf-8")
+    assert core.render_steps(tmp_path) == ["パス1済（1件）"]
+
+
+def test_synthesize_tts_cmd_relative_path_and_force():
+    render_dir = core.PROJECT_ROOT / "renders" / "2026-12-09 16-56-13"
+    cmd = core.synthesize_tts_cmd("py", render_dir)
+    assert cmd == ["py", "scripts/synthesize_tts.py", str(Path("renders/2026-12-09 16-56-13"))]
+    assert core.synthesize_tts_cmd("py", render_dir, force=True)[-1] == "--force"
+
+
+def test_gsv_server_cmd_and_health_url():
+    cmd = core.gsv_server_cmd(core.DEFAULT_SETTINGS)
+    assert cmd[0].endswith("python.exe") and cmd[1] == "scripts/gsv_server.py"
+    assert core.gsv_server_cmd(dict(core.DEFAULT_SETTINGS, gsv_python="X"))[0] == "X"
+    assert core.GSV_HEALTH_URL.endswith(":5200/health")
+    assert not core.gsv_running("http://127.0.0.1:9/health", timeout=0.2)
+
+
+def test_summary_log_shows_synthesize_lines():
+    assert core.is_summary_line("INFO [合成] 3/46 #5 move_used t=40.1s 速さ1.25 (2.1秒) おっ")
+    assert core.is_summary_line("INFO パス1.2 完了: 46件を合成（収まらず速くした 2件・それでも次の実況にかかる 0件）")
+    assert core.is_summary_line("INFO 合成待ちの実況はありません（作り直すなら --force）")

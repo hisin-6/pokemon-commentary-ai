@@ -22,6 +22,11 @@
     動画化（スキャンから）＝スキャン結果が無い → DB記録→パス1を続けて予約する
     動画化（要再スキャン）＝スキャンがコードより古い → スキャンし直すか、そのまま作るか選ぶ
     （DB記録が失敗したら、続けて予約したパス1は動かさない）
+- パス1.2（音声）（2026-12-17）: 音声エンジン gsv で作ったパス1の実況を GPT-SoVITS でまとめて合成する
+    （synthesize_tts.py）。先に「GSV起動」でサーバーを立ち上げておく。一覧の「動画化」欄に
+    「音声待ち（N件）」が出ている間は、フィラー作成・合成（パス2）に進めない
+- SBV2起動／GSV起動: 音声合成サーバーを別ウィンドウで起動する（止めるときはそのウィンドウを閉じる）。
+    gsv のパス1はサーバー不要（VRAM対策）。パス1が終わってから GSV起動 を押す
 - フィラー試し／フィラー作成（パス1.5・2026-12-14）: 選んだ試合の無言区間を埋めるフィラーを作る。
     試し＝文面をログに出すだけ（fillers.jsonl も音声も作らない）／作成＝本番（音声も作る）。
     Bedrockは毎回ちがう文面になるので、試しで見た文面と本番は別物。作ったら必ずネタバレ検査
@@ -78,7 +83,7 @@ class MatchLauncherApp:
 
         self.refresh()
         self._poll()
-        self._check_sbv2()
+        self._check_servers()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ── 画面 ────────────────────────────────────────────────────
@@ -103,6 +108,10 @@ class MatchLauncherApp:
         self.sbv2_var = tk.StringVar(value="SBV2: 確認中")
         ttk.Label(row, textvariable=self.sbv2_var).pack(side="left", padx=(12, 4))
         ttk.Button(row, text="SBV2起動", command=self._start_sbv2).pack(side="left")
+
+        self.gsv_var = tk.StringVar(value="GSV: 確認中")
+        ttk.Label(row, textvariable=self.gsv_var).pack(side="left", padx=(12, 4))
+        ttk.Button(row, text="GSV起動", command=self._start_gsv).pack(side="left")
 
     def _build_table(self) -> None:
         frame = ttk.Frame(self.root, padding=8)
@@ -135,6 +144,7 @@ class MatchLauncherApp:
         self.render_btn_var = tk.StringVar(value="動画化（パス1）")
         ttk.Button(row, textvariable=self.render_btn_var, width=22,
                    command=self._render_selected).pack(side="left")
+        ttk.Button(row, text="パス1.2（音声）", command=self._synthesize_selected).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="フィラー試し", command=lambda: self._gap_selected(dry_run=True)).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="フィラー作成", command=lambda: self._gap_selected(dry_run=False)).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="ネタバレ検査", command=self._spoiler_selected).pack(side="left", padx=(4, 0))
@@ -252,6 +262,9 @@ class MatchLauncherApp:
             self._enqueue(f"DB記録 {s.stem}", core.record_only_cmd(sys.executable, s.video, self.settings))
         self._enqueue(f"動画化 {s.stem}", core.from_scan_cmd(sys.executable, s.stem, self.settings),
                       needs_prev=rescan)
+        if tts == "gsv":
+            self._append_log("[ランチャー] gsv のパス1は音声を作りません。終わったら「GSV起動」→"
+                             "「パス1.2（音声）」の順に押してください")
 
     def _gap_selected(self, dry_run: bool) -> None:
         """パス1.5（フィラー生成・2026-12-14）。試し＝文面をログに出すだけ（fillers.jsonl を書かない）。"""
@@ -275,7 +288,17 @@ class MatchLauncherApp:
                 messagebox.showwarning(title, "パス1はSBV2の声で作っています。「SBV2起動」を押して、"
                                        "起動を待ってからもう一度押してください。")
                 return
-            if engine != "sbv2" and not messagebox.askyesno(
+            if engine == "gsv":
+                pending = core.pending_tts_count(render_dir)
+                if pending:
+                    messagebox.showwarning(title, f"音声合成待ちの実況が {pending} 件あります。"
+                                           "先に「パス1.2（音声）」を回してください。")
+                    return
+                if not core.gsv_running():
+                    messagebox.showwarning(title, "パス1はGPT-SoVITSの声で作っています。「GSV起動」を押して、"
+                                           "起動を待ってからもう一度押してください。")
+                    return
+            elif engine != "sbv2" and not messagebox.askyesno(
                     title, f"パス1の音声合成エンジンは {engine} です。そのサーバーは起動していますか？"):
                 return
             if (render_dir / "fillers.jsonl").exists() and not messagebox.askyesno(
@@ -311,6 +334,11 @@ class MatchLauncherApp:
         render_dir = self._one_rendered(title)
         if render_dir is None:
             return
+        pending = core.pending_tts_count(render_dir)
+        if pending:
+            messagebox.showwarning(title, f"音声合成待ちの実況が {pending} 件あります。"
+                                   "先に「パス1.2（音声）」を回してください。")
+            return
         if not (render_dir / "fillers.jsonl").exists() and not messagebox.askyesno(
                 title, "フィラー（パス1.5）がまだです。フィラー無しで合成しますか？"):
             return
@@ -322,6 +350,33 @@ class MatchLauncherApp:
             self._enqueue(f"合成 {render_dir.name}", core.compose_cmd(render_dir), needs_prev=True)
         else:
             self._enqueue(f"合成 {render_dir.name}", core.compose_cmd(render_dir))
+
+    def _synthesize_selected(self) -> None:
+        """パス1.2（2026-12-17）。gsv で作ったパス1の実況を GPT-SoVITS でまとめて合成する。"""
+        title = "パス1.2（音声）"
+        render_dir = self._one_rendered(title)
+        if render_dir is None:
+            return
+        engine = core.render_tts_engine(render_dir)
+        if engine != "gsv":
+            messagebox.showinfo(title, f"この試合のパス1は {engine} で作ったので、音声はもうできています"
+                                "（パス1.2は gsv のときだけ）。")
+            return
+        if not core.gsv_running():
+            messagebox.showwarning(title, "GPT-SoVITSサーバーが起動していません。「GSV起動」を押して、"
+                                   "「GSV: 起動中 ✅」になってからもう一度押してください。")
+            return
+        force = False
+        pending = core.pending_tts_count(render_dir)
+        if pending == 0:
+            if not messagebox.askyesno(
+                    title, "音声はもう全部できています。全部作り直しますか？（--force・数分かかります）"):
+                return
+            force = True
+        self._enqueue(f"パス1.2 {render_dir.name}",
+                      core.synthesize_tts_cmd(sys.executable, render_dir, force=force))
+        self._append_log("[ランチャー] 1文につき声の長さと同じくらいかかります（約46文で5分ほど）。"
+                         "途中で止めても、もう一度押せば残りだけ合成します")
 
     def _read_ratings(self) -> None:
         targets = self._selected()
@@ -484,12 +539,34 @@ class MatchLauncherApp:
         self.sbv2_var.set("SBV2: 起動中…")
         self._append_log("[ランチャー] SBV2サーバーを別ウィンドウで起動しました（準備に1分ほどかかります）")
 
-    def _check_sbv2(self) -> None:
+    def _start_gsv(self) -> None:
+        """GPT-SoVITSサーバー（2026-12-17）。待機約2.6GB・合成中ピーク約4.2GBのVRAMを使う。"""
+        if core.gsv_running():
+            messagebox.showinfo("GSV", "GPT-SoVITSサーバーはもう起動しています")
+            return
+        if self.current_job and self.current_job.startswith(("動画化", "DB記録")) and not messagebox.askyesno(
+                "GSV", f"いま「{self.current_job}」が動いています。GPT-SoVITSを一緒に載せると"
+                "VRAMが足りなくなるかもしれません。それでも起動しますか？"):
+            return
+        cmd = core.gsv_server_cmd(self.settings)
+        if not Path(cmd[0]).exists():
+            messagebox.showerror("GSV", f"GPT-SoVITSのPythonが見つかりません: {cmd[0]}")
+            return
+        subprocess.Popen(cmd, cwd=core.PROJECT_ROOT, creationflags=_CREATE_NEW_CONSOLE)
+        self.gsv_var.set("GSV: 起動中…")
+        self._append_log("[ランチャー] GPT-SoVITSサーバーを別ウィンドウで起動しました"
+                         "（モデルの読み込みに少しかかります。止めるときはそのウィンドウを閉じてください）")
+
+    def _check_servers(self) -> None:
         def worker():
-            running = core.sbv2_running()
-            self.root.after(0, lambda: self.sbv2_var.set("SBV2: 起動中 ✅" if running else "SBV2: 停止"))
+            sbv2 = core.sbv2_running()
+            gsv = core.gsv_running()
+            def apply():
+                self.sbv2_var.set("SBV2: 起動中 ✅" if sbv2 else "SBV2: 停止")
+                self.gsv_var.set("GSV: 起動中 ✅" if gsv else "GSV: 停止")
+            self.root.after(0, apply)
         threading.Thread(target=worker, daemon=True).start()
-        self.root.after(5000, self._check_sbv2)
+        self.root.after(5000, self._check_servers)
 
     # ── 実行 ────────────────────────────────────────────────────
     def _enqueue(self, label: str, cmd: list[str], needs_prev: bool = False) -> None:

@@ -24,6 +24,7 @@ TEAM_PREVIEW_NAME = "team_preview.json"           # src.pokedb.team_preview と�
 MATCH_INFO_NAME = "match_info.json"               # src.analytics.match_info と同じ
 VIDEO_SUFFIXES = (".mp4", ".mkv", ".mov")
 SBV2_HEALTH_URL = "http://127.0.0.1:5100/health"
+GSV_HEALTH_URL = "http://127.0.0.1:5200/health"   # scripts/gsv_server.py の DEFAULT_PORT
 
 # 設定はリポジトリの外（ユーザーのホーム）に置く。EC2のURL等をgitに載せないため
 SETTINGS_PATH = Path.home() / ".aituber_match_launcher.json"
@@ -34,6 +35,7 @@ DEFAULT_SETTINGS = {
     "persona": "neutral",
     "game_mode": "champions",
     "sbv2_python": r"C:\Users\rotat\Style-Bert-VITS2\venv\Scripts\python.exe",
+    "gsv_python": r"C:\Users\rotat\GPT-SoVITS\GPT-SoVITS-v2pro-20250604\runtime\python.exe",
     "last_regulation": "",
 }
 TTS_ENGINES = ("sbv2", "gsv", "voicevox")
@@ -151,6 +153,9 @@ def render_steps(render_dir: Path) -> list[str]:
     if manifest.exists():
         lines = [ln for ln in manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
         steps.append(f"パス1済（{len(lines)}件）")
+        pending = pending_tts_count(render_dir)
+        if pending:
+            steps.append(f"音声待ち（{pending}件）")
     if (render_dir / "fillers.jsonl").exists():
         steps.append("フィラー済")
     if any(render_dir.glob("*_commentary_biim.mp4")):
@@ -290,6 +295,35 @@ def render_tts_engine(render_dir: Path) -> str:
     return _read_json(render_dir / "render_info.json").get("tts_engine", "voicevox")
 
 
+def pending_tts_count(render_dir: Path) -> int:
+    """manifest.jsonl に残っている音声合成待ち（tts_pending・--tts gsv のパス1）の件数。"""
+    manifest = render_dir / "manifest.jsonl"
+    if not manifest.exists():
+        return 0
+    count = 0
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            if json.loads(line).get("tts_pending"):
+                count += 1
+        except json.JSONDecodeError:
+            continue
+    return count
+
+
+def synthesize_tts_cmd(python: str, render_dir: Path, force: bool = False) -> list[str]:
+    """パス1.2（GPT-SoVITSで音声をまとめて合成・ADR-011・2026-12-17）。"""
+    try:
+        rel = render_dir.relative_to(PROJECT_ROOT)
+    except ValueError:
+        rel = render_dir
+    cmd = [python, "scripts/synthesize_tts.py", str(rel)]
+    if force:
+        cmd.append("--force")
+    return cmd
+
+
 def team_preview_cmd(python: str, status: MatchStatus) -> list[str]:
     # 入力済みならそのフォルダ、まだなら解析用フォルダに保存する（戦況DBにすぐ反映され、
     # --from-scan でも使われる）
@@ -347,6 +381,14 @@ def sbv2_server_cmd(settings: dict) -> list[str]:
     return [settings.get("sbv2_python", DEFAULT_SETTINGS["sbv2_python"]), "scripts/sbv2_server.py"]
 
 
+def gsv_server_cmd(settings: dict) -> list[str]:
+    return [settings.get("gsv_python", DEFAULT_SETTINGS["gsv_python"]), "scripts/gsv_server.py"]
+
+
+def gsv_running(url: str = GSV_HEALTH_URL, timeout: float = 1.0) -> bool:
+    return sbv2_running(url, timeout)
+
+
 def sbv2_running(url: str = SBV2_HEALTH_URL, timeout: float = 1.0) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as res:
@@ -362,6 +404,8 @@ _SUMMARY_LOG_KEYS = (
     "[DB記録のみ]", "[戦況ウェアハウス]", "[スキャン結果", "[レンダ]", "[ターン]",
     "[技ログ] 検出", "[気絶", "バトル開始", "battle_end", "=== ", "[レート]",
     "無言区間", "フィラー", "dry-run", "破棄",
+    # パス1.2（音声合成）
+    "[合成]", "パス1.2", "合成待ち",
     # ネタバレ検査（タイムライン全部）・パス2
     " EV ", " ★F ", " 📺 ", "先読み", "⚠", "→ ", "fillers.jsonl",
     "実況 ", "スケジュール", "実況トラック", "字幕", "吹き出し", "合成完了", "ffmpegが失敗",
