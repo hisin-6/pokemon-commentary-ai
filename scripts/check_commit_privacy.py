@@ -52,6 +52,8 @@ _SAFE_IPS = ("1.2.3.4", "8.8.8.8", "1.1.1.1")
 _PHONE = re.compile(r"(?<![\d-])0\d{1,3}-\d{2,4}-\d{4}(?![\d-])")
 _HOME_PATH = re.compile(r"(?:[\\/]Users[\\/]+|/home/)(?!<|\{|\$|user\b|username\b)[\w.-]+")
 
+_MONEY = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+ ?万) ?円|[¥￥] ?\d[\d,]*")
+
 _NG_NAMES = re.compile(
     r"(?i)(?:^|/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]*)?|id_(?:rsa|ed25519|ecdsa)"
     r"|credentials(?:\.json)?|[^/]+\.(?:pem|key|ppk|p12|pfx))$")
@@ -100,6 +102,8 @@ def scan_text(text: str, where: str, terms: list[str] = ()) -> list[Finding]:
     found += [Finding(NG, "登録した言葉", where, mask(t)) for t in terms if t.lower() in lowered]
     found += [Finding(CHECK, "ユーザー名入りのパス", where, mask(m.group().lstrip("\\/")))
               for m in _HOME_PATH.finditer(text)]
+    found += [Finding(CHECK, "金額（契約・見積もりなら伏せる）", where, mask(m.group()))
+              for m in _MONEY.finditer(text)]
     return found
 
 

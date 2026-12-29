@@ -53,6 +53,11 @@ def test_home_path_is_check_only():
     assert _levels("/home/" + "<user>/x") == []
 
 
+@pytest.mark.parametrize("text", ["12," + "300円", "5" + "万円", "¥" + "4,000"])
+def test_money_is_check_only(text):
+    assert _levels(text) == [cp.CHECK]
+
+
 def test_registered_terms(tmp_path):
     path = tmp_path / "terms.txt"
     path.write_text("# メモ\n\n山田花子\n", encoding="utf-8")
