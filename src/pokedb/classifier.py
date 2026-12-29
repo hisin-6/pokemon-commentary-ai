@@ -42,11 +42,14 @@ _DAKUTEN_REMOVE = str.maketrans(
 # 「ポリゴンZ」の誤読（2026-12-29実機）: 現行OCRは末尾の「Z」を「ス」、「ポ」を「ボ」と
 # 安定して読む（「ボリゴンス」）。DB名は全角の「ポリゴンＺ」なので、半角「Z」と合わせて
 # ここでそろえる。後ろにカタカナが続く「ス」は別の語の頭かもしれないので触らない。
-_PORYGON_Z_RE = re.compile(r"[ポボホ]リゴン(?:[ZＺ]|[スズ](?![ァ-ヴー]))")
+_PORYGON_Z_RE = re.compile(r"[ポボホ]リゴン(?:[ZzＺ]|[スズ](?![ァ-ヴー]))")
+# 「Z」は「2」とも読まれる。ポリゴン２が使えないルール（champions）のときだけＺとみなす。
+_PORYGON_2_RE = re.compile(r"[ポボホ]リゴン[2２]")
 
 
-def _fix_known_misread(text: str) -> str:
-    return _PORYGON_Z_RE.sub("ポリゴンＺ", text)
+def _fix_known_misread(text: str, two_is_z: bool = False) -> str:
+    text = _PORYGON_Z_RE.sub("ポリゴンＺ", text)
+    return _PORYGON_2_RE.sub("ポリゴンＺ", text) if two_is_z else text
 
 
 # ─── 閾値 ────────────────────────────────────────────────────────────────────
@@ -188,6 +191,10 @@ class PokeClassifier:
         for row in self._conn.execute("SELECT name_ja FROM items"):
             self._items.append(row["name_ja"])
 
+    def _fix_misread(self, text: str) -> str:
+        two_is_z = "ポリゴンＺ" in self._pokemon_rows and "ポリゴン２" not in self._pokemon_rows
+        return _fix_known_misread(text, two_is_z=two_is_z)
+
     # ── メイン分類 ───────────────────────────────────────────────────────────
 
     def classify(self, text: str) -> ClassifyResult:
@@ -198,7 +205,7 @@ class PokeClassifier:
         if not text or len(text) < 2:
             return _UNKNOWN
 
-        text = _fix_known_misread(text)
+        text = self._fix_misread(text)
         best = _UNKNOWN
 
         for category, entries in (
@@ -320,7 +327,7 @@ class PokeClassifier:
         if keys is None or len(keys) != len(self._pokemon):
             keys = [self._pokemon_match_key(n) for n in self._pokemon]
             self._pokemon_keys = keys
-        query = self._pokemon_match_key(_fix_known_misread(text))
+        query = self._pokemon_match_key(self._fix_misread(text))
         matches = process.extract(query, keys, scorer=fuzz.WRatio, limit=5)
         if not matches:
             return None

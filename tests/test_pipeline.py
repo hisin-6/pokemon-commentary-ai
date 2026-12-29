@@ -5092,6 +5092,40 @@ class TestFixHpDenominator:
         """最大HPがまだ決まっていない（1票だけ）うちは読みをそのまま使う。"""
         assert self.tracker._fix_hp_denominator(self.p, "137/472") == "137/472"
 
+    def _full_bar(self, pct=0.996, times=3):
+        for _ in range(times):
+            self.tracker.update_pixel_hp({"player_0": pct})
+
+    def test_full_bar_fixes_misread_denominator(self):
+        """2026-12-29実機: 満タンの「162/162」を「162/182」と読んでもバーの長さで直し、
+        そのあとダメージを受けた正しい読み「63/162」を書き換えない。"""
+        self._read("162/182")
+        self._full_bar()
+        assert self.p.hp == "162/162"
+        self._read("162/182")
+        assert self.p.hp == "162/162"
+        self._read("63/162")
+        assert self.p.hp == "63/162"
+
+    def test_full_reading_outweighs_misreads(self):
+        """「162/162」は2か所が同じ値に読めているので、数回の「162/182」に負けない。"""
+        self._read("162/182")
+        self._read("162/162")
+        self._read("162/182")
+        assert self.p.hp == "162/162"
+
+    def test_stale_full_bar_does_not_rewrite_max_hp(self):
+        """最大HPを確かめたあとは、ダメージ直後にバーの古い値が残っていても変えない。"""
+        self._read("162/162")
+        self._read("131/162")
+        self._full_bar(times=5)
+        assert self.p.hp == "131/162"
+
+    def test_damaged_bar_does_not_rewrite_max_hp(self):
+        self._read("150/172")
+        self._full_bar(pct=0.87, times=5)
+        assert self.p.hp == "150/172"
+
     def test_percent_format_untouched(self):
         """相手側の%表示は対象外。"""
         opp = FieldPokemon(name="フシギバナ")

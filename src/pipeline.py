@@ -1380,6 +1380,8 @@ class FieldPokemon:
     mega_evolved: bool = False                    # メガシンカ済みか（戦況推論強化・2026-08-04）
     mega_form: str = ""                           # メガシンカ後の姿の名前（メガリザードンX 等・決められなければ空・2026-12-10）
     max_hp_votes: dict[int, int] = field(default_factory=dict)  # 「X/Y」の分母Yの観測回数（最大HPの多数決・2026-12-13）
+    max_hp_sure: bool = False                     # 満タンの表示で最大HPを確かめられたか（2026-12-29）
+    full_bar_count: int = 0                       # HPバー満タンを続けて観測した回数
 
 
 class BattleStateTracker:
@@ -1575,6 +1577,35 @@ class BattleStateTracker:
 
     # 最大HP（「X/Y」のY）を決めるのに必要な最少の観測回数
     _MAX_HP_MIN_VOTES = 2
+    # 「162/162」のように分子と分母が一致した読みは、2か所が同じ値に読めているので
+    # 1回で数票分とみなす（2026-12-29）
+    _MAX_HP_FULL_VOTES = 3
+    _FULL_BAR_PCT = 0.98     # HPバーがこれ以上なら満タン
+    _FULL_BAR_MIN_COUNT = 3  # バーの古い値が残っている場合に備えて、続けて見えた回数で確かめる
+
+    def _fix_max_hp_from_full_bar(self, slot: FieldPokemon, pct: float) -> None:
+        """HPバーが満タンなのに「162/182」と読めている場合、分母の読み違いとみなして
+        分子を最大HPにする。
+
+        実機 2026-12-29: 試合の最初にポリゴンＺの「162/162」を「162/182」「162/184」と
+        読んだ動画が3本中3本あり、その分母が多数決で先に決まって、後の正しい読み
+        「63/162」まで「63/182」に書き換えていた。
+        ダメージを受けた直後はバーの値が遅れて更新されるので、最大HPを一度でも
+        満タンの表示で確かめたポケモンには使わない。
+        """
+        slot.full_bar_count = slot.full_bar_count + 1 if pct >= self._FULL_BAR_PCT else 0
+        if slot.max_hp_sure or slot.full_bar_count < self._FULL_BAR_MIN_COUNT:
+            return
+        m = re.fullmatch(r'(\d+)/(\d+)', slot.hp or "")
+        if not m:
+            return
+        cur, denom = int(m.group(1)), int(m.group(2))
+        if not (0.8 * denom <= cur < denom):
+            return
+        log.info("[数値HP] %s の読み %s → %d/%d（HPバーが満タン）", slot.name, slot.hp, cur, cur)
+        slot.max_hp_votes[cur] = max(slot.max_hp_votes.values(), default=0) + self._MAX_HP_FULL_VOTES
+        slot.max_hp_sure = True
+        slot.hp = f"{cur}/{cur}"
 
     def _fix_hp_denominator(self, slot: FieldPokemon, hp: str) -> str | None:
         """「現在HP/最大HP」形式の読みの分母（最大HP）を、そのポケモンでこれまで
@@ -1594,7 +1625,9 @@ class BattleStateTracker:
             return hp
         cur, denom = int(m.group(1)), int(m.group(2))
         votes = slot.max_hp_votes
-        votes[denom] = votes.get(denom, 0) + 1
+        votes[denom] = votes.get(denom, 0) + (self._MAX_HP_FULL_VOTES if cur == denom else 1)
+        if cur == denom:
+            slot.max_hp_sure = True
         best, best_cnt = max(votes.items(), key=lambda kv: kv[1])
         if best_cnt < self._MAX_HP_MIN_VOTES or denom == best:
             return hp
@@ -2221,6 +2254,7 @@ class BattleStateTracker:
                     # 名前OCRでの独立再検出頻度が低い個体（実機: 07-00-19のオオニューラ）が
                     # _ON_FIELD_MISS_THRESHOLD で誤って場から降ろされるのを防ぐ。
                     p.last_seen_turn = self.game_turn
+                    self._fix_max_hp_from_full_bar(p, pct)
                     if old is None or abs(pct - old) >= 0.05:
                         log.info("[HPpx] %s %s → %.1f%%", key, p.name, pct * 100)
                     matched = True
@@ -6309,7 +6343,12 @@ class Pipeline:
         if any("戻って" in t for t in texts):
             for text in texts:
                 if text.endswith("は") and len(text) >= 3:
-                    pokemon_name_candidate = text[:-1]
+                    # 読み違えた名前のままだと場のポケモンが見つからない（2026-12-29実機:
+                    # 「ボリゴンスは…戻っていく」でポリゴンＺが場に残り、代わりに出た
+                    # ポケモンとHPの左右が入れ替わった）
+                    raw = text[:-1]
+                    pokemon_name_candidate = (
+                        (self._classifier and self._classifier.match_pokemon_name(raw)) or raw)
                     found = self._battle_tracker.set_not_on_field(pokemon_name_candidate)
                     if found:
                         log.info(f"[交代検知] {pokemon_name_candidate} が場から退いた（「戻っていく」テキスト検出）")
@@ -6701,6 +6740,7 @@ class Pipeline:
             # 「(トレーナー名)は 〇〇を 引っこめた」= 相手の交代
             self._battle_tracker.mark_bench_by_name(canonical, side="opponent")
         elif event_type == "status":
+            pokemon = self._resolve_message_pokemon(pokemon)[0] or pokemon
             self._battle_tracker.update_status_by_name(pokemon, ev.get("status", ""))
 
     def _move_log_display(self, n: int = 5) -> list[str]:

@@ -69,7 +69,7 @@ class TestPorygonZMisread:
     """2026-12-29実機: 「ポリゴンZ」が名前表示・メッセージとも「ボリゴンス」と読まれ、
     classify() が「不明」を返していた。"""
 
-    @pytest.mark.parametrize("text", ["ポリゴンZ", "ポリゴンＺ", "ボリゴンス", "ボリゴンスの", "ボリゴンスは"])
+    @pytest.mark.parametrize("text", ["ポリゴンZ", "ポリゴンＺ", "ボリゴンス", "ボリゴンスの", "ボリゴンスは", "ボリゴンz", "ボリゴン2"])
     def test_classified_as_porygon_z(self, clf, text):
         r = clf.classify(text)
         assert (r.category, r.canonical_ja, r.confident) == ("pokemon", "ポリゴンＺ", True)
@@ -78,6 +78,27 @@ class TestPorygonZMisread:
     @pytest.mark.parametrize("text", ["ボリゴンスピード", "ポリゴン２", "ポリゴン"])
     def test_other_text_is_not_rewritten(self, text):
         assert _fix_known_misread(text) == text
+
+    @pytest.mark.parametrize("name", ["ボリゴンス", "ボリゴンz", "ボリゴン2"])
+    def test_pivot_message_takes_it_off_the_field(self, clf, name):
+        """「〜は 〇〇の元へ 戻っていく!」（ボルトチェンジ等）で控えに戻る。"""
+        p = Pipeline.__new__(Pipeline)
+        p._classifier = clf
+        p._battle_tracker = BattleStateTracker()
+        slot = FieldPokemon(name="ポリゴンＺ", on_field=True)
+        p._battle_tracker._player.append(slot)
+        p._update_switch_out([{"text": t, "confidence": 0.9, "bbox": None}
+                              for t in (f"{name}は", "もと", "もど", "ヒシンの元ヘ", "戻っていく!")])
+        assert slot.on_field is False
+
+    def test_status_message(self, clf):
+        p = Pipeline.__new__(Pipeline)
+        p._classifier = clf
+        p._battle_tracker = BattleStateTracker()
+        slot = FieldPokemon(name="ポリゴンＺ", on_field=True)
+        p._battle_tracker._player.append(slot)
+        p._handle_message_event({"type": "status", "pokemon": "ボリゴンス", "status": "やけど"})
+        assert slot.status == "やけど"
 
 
 class TestHandleMessageEvent:
