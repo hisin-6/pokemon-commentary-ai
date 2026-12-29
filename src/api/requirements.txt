@@ -5,7 +5,7 @@
 # Flask / gunicorn は旧venv（Python 3.9）で動作実績のあるバージョンに固定。
 # boto3 は Bedrock の新モデル対応のため更新を許可する（メジャーだけ固定）。
 #
-# EC2の配置先: /home/app_admin/pokemon-api/requirements.txt（server.py と同じ直下）
+# EC2の配置先: /home/<ユーザー名>/pokemon-api/requirements.txt（server.py と同じ直下）
 # インストール: venv312/bin/pip install -r requirements.txt
 # 移行後の実バージョン記録: EC2で venv312/bin/pip freeze → 結果をローカルの src/api/requirements.lock.txt に保存
 Flask==3.1.3

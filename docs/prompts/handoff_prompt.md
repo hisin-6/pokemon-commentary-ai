@@ -182,11 +182,11 @@ venv\Scripts\python.exe src/pipeline.py --camera 3 --model runs/detect/train4/we
 ## EC2 デプロイ
 
 - **WinSCP で直接ファイル転送**（git pull は使っていない）
-- デプロイ先: `/home/app_admin/pokemon-api/server.py`
+- デプロイ先: `/home/<ユーザー名>/pokemon-api/server.py`
 - gunicorn 再起動:
   ```bash
   kill $(pgrep -f "gunicorn.*server:app" | head -1)
-  cd /home/app_admin/pokemon-api
+  cd /home/<ユーザー名>/pokemon-api
   venv/bin/gunicorn -w 2 -b 127.0.0.1:8000 server:app --daemon
   ```
 - ヘルスチェック: `curl -UseBasicParsing http://<EC2-IP>:5000/health`

@@ -9,7 +9,7 @@
 | 項目 | 値 |
 |------|-----|
 | サービス名 | `pokemon-api` |
-| アプリディレクトリ | `/home/app_admin/pokemon-api/` |
+| アプリディレクトリ | `/home/<ユーザー名>/pokemon-api/` |
 | gunicorn ポート | `127.0.0.1:8000`（内部のみ） |
 | nginx ポート | `5000`（外部公開） |
 | nginx 設定ファイル | `/etc/nginx/conf.d/pokemon-api.conf` |
@@ -92,7 +92,7 @@ sudo tail -50 /var/log/nginx/error.log
 ```bash
 # ローカル（WSL2）から転送
 scp /mnt/c/Users/rotat/AITuberProject/src/api/server.py \
-  app_admin@{EC2のElasticIP}:/home/app_admin/pokemon-api/
+  <ユーザー名>@{EC2のElasticIP}:/home/<ユーザー名>/pokemon-api/
 
 # EC2 でサービスを再起動
 sudo systemctl restart pokemon-api
