@@ -36,7 +36,7 @@ _BONES = {"Spine", "LeftUpperArm", "RightThumbIntermediate"}
 
 def _vrm0(groups, bones=("spine", "leftUpperArm", "rightThumbIntermediate")):
     return {"extensions": {"VRM": {
-        "meta": {"title": "くれぴ", "author": "エンドウ", "licenseName": "Other"},
+        "meta": {"title": "くれぴ", "author": "テスト作者", "licenseName": "Other"},
         "blendShapeMaster": {"blendShapeGroups": groups},
         "humanoid": {"humanBones": [{"bone": b, "node": i} for i, b in enumerate(bones)]},
     }}}
@@ -57,7 +57,7 @@ class TestVrm0:
         assert r.ok
         assert r.spec_version == "0.x"
         assert not r.missing_recommended_expressions
-        assert r.meta["author"] == "エンドウ"
+        assert r.meta["author"] == "テスト作者"
 
     def test_missing_required_expression_is_ng(self):
         groups = [g for g in _ALL0 if g["name"] != "Sorrow"]
