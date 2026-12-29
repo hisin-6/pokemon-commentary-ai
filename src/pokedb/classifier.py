@@ -20,6 +20,7 @@ OCR で読み取ったテキストを rapidfuzz で fuzzy マッチングし、
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
@@ -37,6 +38,16 @@ _DAKUTEN_REMOVE = str.maketrans(
     "ガギグゲゴザジズゼゾダヂヅデドバビブベボヴ",
     "カキクケコサシスセソタチツテトパピプペポウ",
 )
+
+# 「ポリゴンZ」の誤読（2026-12-29実機）: 現行OCRは末尾の「Z」を「ス」、「ポ」を「ボ」と
+# 安定して読む（「ボリゴンス」）。DB名は全角の「ポリゴンＺ」なので、半角「Z」と合わせて
+# ここでそろえる。後ろにカタカナが続く「ス」は別の語の頭かもしれないので触らない。
+_PORYGON_Z_RE = re.compile(r"[ポボホ]リゴン(?:[ZＺ]|[スズ](?![ァ-ヴー]))")
+
+
+def _fix_known_misread(text: str) -> str:
+    return _PORYGON_Z_RE.sub("ポリゴンＺ", text)
+
 
 # ─── 閾値 ────────────────────────────────────────────────────────────────────
 
@@ -187,6 +198,7 @@ class PokeClassifier:
         if not text or len(text) < 2:
             return _UNKNOWN
 
+        text = _fix_known_misread(text)
         best = _UNKNOWN
 
         for category, entries in (
@@ -308,7 +320,7 @@ class PokeClassifier:
         if keys is None or len(keys) != len(self._pokemon):
             keys = [self._pokemon_match_key(n) for n in self._pokemon]
             self._pokemon_keys = keys
-        query = self._pokemon_match_key(text)
+        query = self._pokemon_match_key(_fix_known_misread(text))
         matches = process.extract(query, keys, scorer=fuzz.WRatio, limit=5)
         if not matches:
             return None

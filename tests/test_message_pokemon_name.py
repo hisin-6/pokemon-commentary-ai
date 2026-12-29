@@ -12,7 +12,7 @@ import sqlite3
 import pytest
 
 from src.pipeline import BattleStateTracker, FieldPokemon, Pipeline
-from src.pokedb.classifier import PokeClassifier
+from src.pokedb.classifier import PokeClassifier, _fix_known_misread
 
 
 @pytest.fixture(scope="module")
@@ -63,6 +63,21 @@ class TestMatchPokemonName:
     @pytest.mark.parametrize("text", ["", "4sは", "あいうえお", "ソウ"])
     def test_garbage_is_rejected(self, clf, text):
         assert clf.match_pokemon_name(text) is None
+
+
+class TestPorygonZMisread:
+    """2026-12-29実機: 「ポリゴンZ」が名前表示・メッセージとも「ボリゴンス」と読まれ、
+    classify() が「不明」を返していた。"""
+
+    @pytest.mark.parametrize("text", ["ポリゴンZ", "ポリゴンＺ", "ボリゴンス", "ボリゴンスの", "ボリゴンスは"])
+    def test_classified_as_porygon_z(self, clf, text):
+        r = clf.classify(text)
+        assert (r.category, r.canonical_ja, r.confident) == ("pokemon", "ポリゴンＺ", True)
+        assert clf.match_pokemon_name(text) == "ポリゴンＺ"
+
+    @pytest.mark.parametrize("text", ["ボリゴンスピード", "ポリゴン２", "ポリゴン"])
+    def test_other_text_is_not_rewritten(self, text):
+        assert _fix_known_misread(text) == text
 
 
 class TestHandleMessageEvent:
