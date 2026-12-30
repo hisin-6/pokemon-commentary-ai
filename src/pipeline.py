@@ -861,6 +861,15 @@ class BattlePhaseClassifier:
             return True
         return any("戦闘中" in t or "たたかえない" in t or "たたかえる" in t for t in texts)
 
+    def expect_replacement(self) -> None:
+        """自分のポケモンが交代技で戻った＝次に代わりを選ぶ画面が来る、と知らせる（2026-12-30）。
+
+        気絶のあとと同じで、代わりを選ぶ途中に「様子を見る」パネルを開くと、新しいターンの
+        コマンド画面と取り違える（実機2026-12-29 21-29-27: ボルトチェンジのあとT2が早く始まり、
+        以降のターンが1つずつずれた）。
+        """
+        self._faint_guard = True
+
     def _apply_faint_guard(self, raw: str, ocr_results: list[dict]) -> str:
         """気絶のあとの「様子を見る」パネルを command_select から外す（2026-12-12）。
 
@@ -3887,7 +3896,9 @@ class Pipeline:
                                 self._flush_pending_battle_start(self._battle_tracker.to_context())
 
                     # ── 技使用・交代メッセージの検出（バトル中は常時監視）──────
-                    if self._battle_active:
+                    if self._battle_active and self._is_battle_log_screen(ocr_results):
+                        log.debug("[ログ画面] 過去のメッセージなので戦況には使わない")
+                    elif self._battle_active:
                         self._update_move_log(ocr_results, is_main_ocr=True, frame=frame)
                         self._update_move_effectiveness(ocr_results)
                         self._update_protect_history(ocr_results)
@@ -6359,6 +6370,11 @@ class Pipeline:
                     found = self._battle_tracker.set_not_on_field(pokemon_name_candidate)
                     if found:
                         log.info(f"[交代検知] {pokemon_name_candidate} が場から退いた（「戻っていく」テキスト検出）")
+                        phase = getattr(self, "_phase_classifier", None)
+                        if phase is not None and any(
+                                s.name == pokemon_name_candidate and not s.on_field
+                                for s in self._battle_tracker._player):
+                            phase.expect_replacement()
 
         # パターン2: 「〇〇\n戻れ！」（Champions式コマンド交代）
         # OCR結合テキストに "戻れ" が含まれる場合、MSG ROI内のトークンを縦順にスキャンして
@@ -6696,20 +6712,34 @@ class Pipeline:
             return matched, False
         return None, False
 
+    @staticmethod
+    def _roster_name_from_fragment(name: str, slots: list) -> str:
+        """名前の切れ端を登録済みのポケモン名に直す。1匹に決まらなければそのまま返す。
+
+        実機2026-12-29 21-29-27: 「ボ / マンダは / たおれた!」と分かれて読まれ、
+        ボーマンダとは別に「マンダ」の気絶が記録された。
+        """
+        if any(s.name == name for s in slots):
+            return name
+        found = {s.name for s in slots if len(name) >= 3 and name in s.name}
+        return found.pop() if len(found) == 1 else name
+
     def _handle_message_event(self, ev: dict) -> None:
         """BattleMessageParser から受け取ったメッセージイベントで戦況を補完する。"""
         event_type = ev["type"]
         pokemon = ev["pokemon"]
         if event_type == "faint":
             # 自分側は従来どおり生の名前でも照合する（補正できた場合だけ置き換える）
-            pokemon = self._resolve_message_pokemon(pokemon)[0] or pokemon
+            pokemon = self._resolve_message_pokemon(pokemon)[0] or self._roster_name_from_fragment(
+                pokemon, self._battle_tracker._player)
             if self._battle_tracker.confirm_player_faint_by_name(pokemon):
                 self._record_action("faint", "player", pokemon)
             else:
                 log.warning(f"[戦況] 気絶メッセージの帰属先が見つかりません: 自分 {pokemon}")
         elif event_type == "opponent_faint":
             resolved, confident = self._resolve_message_pokemon(pokemon)
-            canonical = resolved or pokemon
+            canonical = resolved or self._roster_name_from_fragment(
+                pokemon, self._battle_tracker._opponent)
             if self._battle_tracker.confirm_opponent_faint_by_name(canonical):
                 self._record_action("faint", "opponent", canonical)
             else:
@@ -6807,6 +6837,19 @@ class Pipeline:
     # 「ダメージを受けた」体で誤実況される事故があった（実機2026-08-14_20-52-59）。
     # 同一メッセージの複数フレームOCRは通常1〜2秒以内に収まるため、3秒に短縮。
     _PROTECT_DEDUP_SEC = 3.0
+
+    _LOG_SCREEN_TITLE_RE = re.compile(r"^ターン\s*\d+$")
+
+    @classmethod
+    def _is_battle_log_screen(cls, ocr_results: list[dict]) -> bool:
+        """「ログを見る」で開く過去ログの画面か（見出しの「ターン 7」で見分ける・2026-12-30）。
+
+        過去のメッセージがそのまま並ぶため、前のターンの「攻撃から身を守った」を
+        今のターンの出来事として記録していた（実機2026-12-29 21-29-27 9分00秒）。
+        """
+        return any(r.get("confidence", 1.0) >= 0.4
+                   and cls._LOG_SCREEN_TITLE_RE.match(r.get("text", "").strip())
+                   for r in ocr_results)
 
     def _update_protect_history(self, ocr_results: list[dict]) -> None:
         """「Xは攻撃から身を守った」（まもる成功）を検出し、時刻・陣営・名前を記録する

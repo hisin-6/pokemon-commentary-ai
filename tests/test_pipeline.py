@@ -1564,6 +1564,33 @@ class TestBattlePhaseClassifier:
         t["now"] = 121.0
         assert clf.detect(self._ocr_list("様子を見る", "たたかう")) == "turn_start"
 
+    def test_info_panel_after_pivot_move_is_not_turn_start(self):
+        """ボルトチェンジの交代先を選ぶ途中のパネルでターンを始めない（2026-12-29 21-29-27）。"""
+        t = {"now": 0.0}
+        clf = BattlePhaseClassifier(debounce_seconds=0.0, clock=lambda: t["now"])
+        clf.detect(self._ocr_list("たたかう"))      # battle_start
+        for now, text in ((10.0, "通信待機中"), (11.0, "通信待機中"), (15.0, "ポリゴンＺの"),
+                          (16.0, "ボルトチェンジ!")):
+            t["now"] = now
+            clf.detect(self._ocr_list(text))
+        clf.expect_replacement()
+        panel = ("能力", "ステータス", "はかいこうせん", "様子を見る")
+        t["now"] = 28.0
+        assert clf.detect(self._ocr_list(*panel)) is None
+        t["now"] = 34.0
+        assert clf.detect(self._ocr_list("交代する", "やめる")) == "switch"
+        t["now"] = 60.0
+        clf.detect(self._ocr_list("ハイパーボイス!"))
+        t["now"] = 70.0
+        assert clf.detect(self._ocr_list("様子を見る", "たたかう")) == "turn_start"
+
+    def test_battle_log_screen_is_recognized(self):
+        """「ログを見る」の画面は見出しの「ターン 7」で見分ける（2026-12-29 21-29-27）。"""
+        is_log = Pipeline._is_battle_log_screen
+        assert is_log(self._ocr_list("ターン7", "command", "サーフゴーは", "攻撃から", "身を守った!"))
+        assert not is_log(self._ocr_list("サーフゴーは", "攻撃から", "身を守った!"))
+        assert not is_log(self._ocr_list("残り3ターン", "様子を見る"))
+
     def test_info_panel_after_faint_survives_communication_blip(self):
         """パネルが開く直前に「通信待機中」が一瞬（1フレーム）映ってもガードは外れない
         （2026-12-12・実機17-24-15の回し直し: 277.6秒に「通ル待機中」conf0.12）。"""
