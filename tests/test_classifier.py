@@ -633,6 +633,23 @@ class TestIsMoveLearnable:
         # ピカチュウは「ムーンフォース」を覚えない（エルフーンの技）
         assert clf.is_move_learnable("ピカチュウ", "ムーンフォース") is False
 
+    def test_true_for_move_only_a_form_learns(self, tmp_path, test_db_path):
+        """すがた違いだけが覚える技（イエッサンのメスのこのゆびとまれ等・2026-12-30）。"""
+        db = tmp_path / "forms.sqlite"
+        db.write_bytes(Path(test_db_path).read_bytes())
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            CREATE TABLE pokemon_forms (id INTEGER PRIMARY KEY, base_name_ja TEXT, name_ja TEXT);
+            CREATE TABLE pokemon_form_moves (form_id INTEGER, move_id INTEGER);
+            INSERT INTO pokemon_forms VALUES (1, 'ピカチュウ', 'ピカチュウ(べつのすがた)');
+            INSERT INTO pokemon_form_moves VALUES (1, 3);
+        """)
+        conn.commit()
+        conn.close()
+        clf = PokeClassifier(db_path=str(db))
+        assert clf.is_move_learnable("ピカチュウ", "ムーンフォース") is True
+        assert clf.is_move_learnable("ピカチュウ", "おいかぜ") is False
+
     def test_true_when_pokemon_unknown(self, clf):
         """判定不能（ポケモン名が解決できない）時は誤ってtentative化しないよう True 側に倒す。"""
         assert clf.is_move_learnable("存在しないポケモン12345", "かみなり") is True

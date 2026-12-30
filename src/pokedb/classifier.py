@@ -47,8 +47,13 @@ _PORYGON_Z_RE = re.compile(r"[ポボホ]リゴン(?:[ZzＺ]|[スズ](?![ァ-ヴ�
 _PORYGON_2_RE = re.compile(r"[ポボホ]リゴン[2２]")
 
 
+# 「ＤＤラリアット」の誤読（2026-12-29実機）: 「ddラリアット」「dラリアット」「dロラリアット」。
+# DB名が全角の大文字なので、半角・小文字のままでは技と判定できない。
+_DD_LARIAT_RE = re.compile(r"[DdＤｄ][DdＤｄロ口0OoＯ]?(?=ラリア)")
+
+
 def _fix_known_misread(text: str, two_is_z: bool = False) -> str:
-    text = _PORYGON_Z_RE.sub("ポリゴンＺ", text)
+    text = _DD_LARIAT_RE.sub("ＤＤ", _PORYGON_Z_RE.sub("ポリゴンＺ", text))
     return _PORYGON_2_RE.sub("ポリゴンＺ", text) if two_is_z else text
 
 
@@ -510,7 +515,24 @@ class PokeClassifier:
             "WHERE pm.pokemon_id = ? AND m.name_ja = ?",
             (row["id"], move_name_ja),
         ).fetchone()
-        return result is not None
+        return result is not None or self._is_form_move(pokemon_name_ja, move_name_ja)
+
+    def _is_form_move(self, base_name_ja: str, move_name_ja: str) -> bool:
+        """すがた違い（イエッサンのメス等）のどれかが覚える技か（2026-12-30）。
+
+        pokemon_moves は基本のすがたの技だけなので、イエッサンのメスだけが覚える
+        「このゆびとまれ」等が、覚えない技として毎回推定扱いになっていた。
+        """
+        try:
+            return self._conn.execute(
+                "SELECT 1 FROM pokemon_forms f "
+                "JOIN pokemon_form_moves fm ON fm.form_id = f.id "
+                "JOIN moves m ON m.id = fm.move_id "
+                "WHERE f.base_name_ja = ? AND m.name_ja = ? LIMIT 1",
+                (base_name_ja, move_name_ja),
+            ).fetchone() is not None
+        except sqlite3.OperationalError:
+            return False  # すがた違いの表が無い古いDB
 
     # ── ユーティリティ ────────────────────────────────────────────────────────
 

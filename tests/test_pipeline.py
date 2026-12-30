@@ -433,6 +433,19 @@ class TestMoveTargetHint:
         hint = pipe._compute_move_target_hint(179.4, 182.9)
         assert "この技は外れた" in hint
 
+    def test_missed_single_target_move_ignores_late_hp_drop(self):
+        """単体技が外れたとき、遅れて更新された前の技のHP減少を混ぜない（2026-12-29
+        21-40-58 T8）。全体技は片方だけ外れることがあるので残す。"""
+        pipe = self._pipe()
+        pipe._miss_history = [432.0]
+        pipe._panel_state_history = [
+            (420.0, self._state(opponent=[("ガオガエン", 60.0, None)])),
+            (435.0, self._state(opponent=[("ガオガエン", 36.0, None)])),
+        ]
+        single = pipe._compute_move_target_hint(429.0, 440.0, move_range="相手単体")
+        assert "この技は外れた" in single and "HPが" not in single
+        assert "60%→36%" in pipe._compute_move_target_hint(429.0, 440.0, move_range="相手全体")
+
     def test_move_range_self_target(self):
         """実機の実例: つるぎのまい等の自分対象の変化技を、観測ゼロのまま相手への
         攻撃として誤爆する事故があった（2026-08-16対策）。move_range（PokeAPI由来の
@@ -653,6 +666,12 @@ class TestUpdateMissHistory:
     def test_detects_bare_atarana_katta(self):
         pipe = self._pipe()
         pipe._update_miss_history(self._ocr(["スコヴィランには", "あたらなかった!"]))
+        assert pipe._miss_history == [179.9]
+
+    def test_detects_kanji_atarana_katta(self):
+        """チャンピオンズは漢字の「当たらなかった」（2026-12-29 21-40-58 T8）。"""
+        pipe = self._pipe()
+        pipe._update_miss_history(self._ocr(["相手の", "ガオガエンには", "あ", "当たらなかった!"]))
         assert pipe._miss_history == [179.9]
 
     def test_no_message_no_record(self):

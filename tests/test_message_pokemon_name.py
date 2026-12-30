@@ -101,6 +101,14 @@ class TestPorygonZMisread:
         assert slot.status == "やけど"
 
 
+class TestDDLariatMisread:
+    """2026-12-29 21-40-58: 「ＤＤラリアット」が半角・小文字で読まれ、3回とも記録されなかった。"""
+
+    @pytest.mark.parametrize("text", ["ddラリアット", "dラリアット", "dロラリアット", "DDラリアット", "ＤＤラリアット"])
+    def test_rewritten_to_db_name(self, text):
+        assert _fix_known_misread(text) == "ＤＤラリアット"
+
+
 class TestHandleMessageEvent:
     def _pipe(self, clf):
         p = Pipeline.__new__(Pipeline)

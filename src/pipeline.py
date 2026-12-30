@@ -5024,6 +5024,11 @@ class Pipeline:
         for t in getattr(self, "_miss_history", []):
             if start < t <= end:
                 hints.append("この技は外れた（対象に命中していない＝ダメージ・効果なし）")
+                if move_range in self._SINGLE_OPPONENT_TARGET_VALUES:
+                    # 単体技が外れたなら、同じ窓のHP減少は表示が遅れて更新された前の技のもの
+                    # （2026-12-29 21-40-58 T8: 外れたはかいこうせんの窓に、直前の
+                    # ハイパーボイスのダメージが入っていた）
+                    drops_found = {}
                 break
         # ひるみ発生（この技がフリンチを引き起こした証拠・2026-08-24）
         for side, name in flinch_hits:
@@ -6644,12 +6649,19 @@ class Pipeline:
             for t, side, name in getattr(self, "_protect_history", []):
                 if start < t <= end:
                     _add("protect", side, name)
-            if any(start < t <= end for t in getattr(self, "_miss_history", [])):
+            missed = any(start < t <= end for t in getattr(self, "_miss_history", []))
+            if missed:
                 _add("miss")
+            # 外れた単体技の窓にあるHP減少は、表示が遅れて更新された前の技のもの
+            classifier = getattr(self, "_classifier", None)
+            missed_single = (missed and classifier is not None and row.get("detail")
+                             and classifier.get_move_target(row["detail"])
+                             in self._SINGLE_OPPONENT_TARGET_VALUES)
             for t, side, name in getattr(self, "_critical_history", []):
                 if start < t <= end:
                     _add("critical", side, name)
-            for (side, name), (base_hp, low_hp) in (self._hp_drop_observations(start, end) or {}).items():
+            drops = {} if missed_single else (self._hp_drop_observations(start, end) or {})
+            for (side, name), (base_hp, low_hp) in drops.items():
                 # 使い手自身の気絶は、どく・すなあらし等のターン終了時のダメージが多い
                 if low_hp <= 0 and name == row.get("pokemon") and labels.get(side) == row.get("side"):
                     continue
@@ -6827,7 +6839,7 @@ class Pipeline:
     # 「こうげきは 外れた!」「〜に あたらなかった!」の命中失敗メッセージ。
     # まもる成功と違い攻撃側・対象名がメッセージに含まれないことが多いため、
     # 名前は取らずタイムスタンプだけ記録する（2026-08-16・技の対象/結果ヒント用）。
-    _MISS_MSG_RE = re.compile(r"(?:こうげきは.{0,10})?(?:外れた|あたらなかった)")
+    _MISS_MSG_RE = re.compile(r"(?:こうげきは.{0,10})?(?:外れた|[あ当]たらなかった)")
     _MISS_DEDUP_SEC = 3.0  # 同一メッセージの複数フレームOCR対策（_PROTECT_DEDUP_SECと同じ理由）
 
     def _update_miss_history(self, ocr_results: list[dict]) -> None:
