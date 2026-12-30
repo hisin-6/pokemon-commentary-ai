@@ -4877,20 +4877,21 @@ class Pipeline:
         以下のHP差分ループだけでは大ダメージ（＝気絶）が一切検出できない
         （2026-08-20修正: renders/2026-08-18_22-24-52の実機検証で発覚——気絶する
         ほどの技だったのに`move_target_hint`が「観測されていない」を返していた）。
-        窓内のどのスナップショットにも一度も現れなかった＝消えたベースラインの
+        窓内の最後のスナップショットにいない＝窓の間に消えたベースラインの
         キーは、(1)最終的に本当に気絶していた（`fainted_names()`に含まれる）
         (2) 窓の後も二度と現れない（生きて控えに下がっただけなら後で再登場し
         得るため、それと区別する誤爆防止）の両方を満たす場合のみ
-        「HPが0まで落ちた」として補完する。"""
+        「HPが0まで落ちた」として補完する。
+        （2026-12-30: 以前は「窓内に一度も現れない」を条件にしていたため、技が当たる
+        前に別のポケモンのHP更新等で1件でもスナップショットが残ると気絶を見落として
+        いた。戦況DBの8試合で気絶39件中12件に結果が付いていなかった）"""
         baseline, window_states = self._panel_state_window(start, end)
         if baseline is None or not window_states:
             return None
         base_map = self._snap_panel_state(baseline)
         drops: dict[tuple, tuple[float, float]] = {}
-        seen_in_window: set = set()
         for state in window_states:
             for key, (hp, _status, hp_text) in self._snap_panel_state(state).items():
-                seen_in_window.add(key)
                 base_hp, _base_status, base_hp_text = base_map.get(key, (None, None, None))
                 if hp is None or base_hp is None:
                     continue
@@ -4914,8 +4915,9 @@ class Pipeline:
         tracker = getattr(self, "_battle_tracker", None)
         fainted_p, fainted_o = tracker.fainted_names() if tracker is not None else (set(), set())
         fainted_by_label = {"自分側": fainted_p, "相手側": fainted_o}
+        still_there = self._snap_panel_state(window_states[-1])
         for key, (base_hp, _base_status, _base_hp_text) in base_map.items():
-            if key in drops or key in seen_in_window or base_hp is None:
+            if key in still_there or base_hp is None:
                 continue
             label, name = key
             if name not in fainted_by_label.get(label, set()):
@@ -6648,6 +6650,9 @@ class Pipeline:
                 if start < t <= end:
                     _add("critical", side, name)
             for (side, name), (base_hp, low_hp) in (self._hp_drop_observations(start, end) or {}).items():
+                # 使い手自身の気絶は、どく・すなあらし等のターン終了時のダメージが多い
+                if low_hp <= 0 and name == row.get("pokemon") and labels.get(side) == row.get("side"):
+                    continue
                 _add("faint" if low_hp <= 0 else "damage", side, name,
                      round(base_hp, 1), round(low_hp, 1))
             for (side, name), status in self._status_change_observations(start, end).items():
@@ -7677,6 +7682,12 @@ class Pipeline:
                 {p.name for p in self._battle_tracker._player if p.on_field and not p.fainted}
                 | {p.name for p in self._battle_tracker._opponent if p.on_field and not p.fainted}
             )
+            # 先に使ったポケモンは、後の技が出るまでに倒れたり交代したりして場にいない
+            # ことがあるので、場ではなく登録済みの全員と突き合わせる（2026-12-30修正・実機
+            # 2026-12-29 21-23-19 T3: ボーマンダがハイパーボイスのあと倒れ、同じターンの
+            # アシレーヌのハイパーボイスが読み直し扱いで消えていた）
+            roster_names = {p.name for p in (self._battle_tracker._player
+                                             + self._battle_tracker._opponent)}
             is_duplicate = False
             for e in self._move_log:
                 if not (e.startswith(f"T{turn_label}:") and e.endswith(f"の{move_name}")):
@@ -7686,9 +7697,9 @@ class Pipeline:
                 if existing_user == pokemon_name:
                     is_duplicate = True  # 完全一致＝同一登録の再検出
                     break
-                if (pokemon_name in on_field_names and existing_user in on_field_names
+                if (pokemon_name in on_field_names and existing_user in roster_names
                         and existing_user != pokemon_name):
-                    continue  # 場にいる別々の実在ポケモンによる正当な同時使用
+                    continue  # 別々の実在ポケモンによる正当な同時使用
                 is_duplicate = True  # 使用者名がロスターと一致しない＝OCR誤読の疑い
                 break
             # 同名ミラー戦で、同じターンに両陣営の同名個体が同じ技を使った（2026-12-11・

@@ -3418,6 +3418,26 @@ class TestMoveSingleDispatch:
             "T0:コノヨザルのれいとうパンチ", "T0:ラグラージのれいとうパンチ"]
         assert self.runner._dispatch_commentary.call_count == 2
 
+    def test_same_turn_same_move_after_first_user_fainted(self):
+        """先に同じ技を使ったポケモンがもう倒れていても、別のポケモンの技は記録する
+        （2026-12-29 21-23-19 T3: 自分のボーマンダのハイパーボイス→ボーマンダ気絶→
+        相手のアシレーヌのハイパーボイスが読み直し扱いで消えていた）。"""
+        manda = FieldPokemon(name="ボーマンダ", on_field=True)
+        self.runner._battle_tracker._player.append(manda)
+        self.runner._battle_tracker._opponent.append(FieldPokemon(name="アシレーヌ", on_field=True))
+        self._set_classifier(moves={"ハイパーボイス"},
+                              pokemon={"ボーマンダ": "ボーマンダ", "アシレーヌ": "アシレーヌ"})
+        Pipeline._update_move_log(self.runner, [
+            _ocr("ボーマンダの", y_center=800.0), _ocr("ハイパーボイス!", y_center=800.0)], is_main_ocr=True)
+        manda.on_field, manda.fainted = False, True
+        for _ in range(2):  # 同じメッセージの読み直しは1件のまま
+            Pipeline._update_move_log(self.runner, [
+                _ocr("あいて", y_center=800.0), _ocr("相手の", y_center=800.0),
+                _ocr("アシレーヌの", y_center=800.0), _ocr("ハイパーボイス!", y_center=800.0)], is_main_ocr=True)
+
+        assert self.runner._move_log == [
+            "T0:ボーマンダのハイパーボイス", "T0:アシレーヌのハイパーボイス"]
+
     def test_same_turn_same_move_unresolved_name_still_deduped(self):
         """使用者名が場のロスターと一致しない（OCR誤読の疑い）場合は従来通り重複として
         スキップする（例: T7:プテラのいわなだれ登録済みの場合のT7:プーラのいわなだれ、

@@ -297,6 +297,45 @@ class TestMoveEffects:
         assert [(e["result"], e["pokemon"], e["hp_before"], e["hp_after"]) for e in effects] == [
             ("faint", "エルフーン", 30.0, 0.0)]
 
+    def test_faint_after_unchanged_snapshot_is_recorded(self, tmp_path):
+        """技のあと一度は元のHPのまま映ってから消えた場合も気絶にする（2026-12-29
+        21-23-19: ふぶきでイエッサンのHPが先に更新され、ポリゴンＺの気絶が漏れた）。"""
+        p = _pipe(tmp_path)
+        p._battle_tracker._player.append(FieldPokemon(name="ポリゴンＺ", fainted=True))
+        p._battle_tracker._player.append(FieldPokemon(name="イエッサン", on_field=True))
+        p._panel_state_history = [
+            (9.0, _panel(player=[("ポリゴンＺ", 45.0, None), ("イエッサン", 69.0, None)])),
+            (13.0, _panel(player=[("ポリゴンＺ", 45.0, None), ("イエッサン", 28.0, None)])),
+            (15.0, _panel(player=[("イエッサン", 28.0, None)])),
+        ]
+        actions = [{"seq": 1, "event_time": 10.0, "kind": "move", "side": "相手", "pokemon": "ユキメノコ"}]
+        assert [(e["result"], e["pokemon"], e["hp_before"], e["hp_after"])
+                for e in p._build_move_effects(actions)] == [
+            ("damage", "イエッサン", 69.0, 28.0), ("faint", "ポリゴンＺ", 45.0, 0.0)]
+
+    def test_switched_out_pokemon_is_not_faint(self, tmp_path):
+        """控えに戻って消えただけのポケモンは気絶にしない。"""
+        p = _pipe(tmp_path)
+        p._battle_tracker._player.append(FieldPokemon(name="ポリゴンＺ"))
+        p._panel_state_history = [
+            (9.0, _panel(player=[("ポリゴンＺ", 45.0, None)])),
+            (13.0, _panel(player=[("ポリゴンＺ", 45.0, None)])),
+            (15.0, _panel(player=[("ボーマンダ", 100.0, None)])),
+        ]
+        actions = [{"seq": 1, "event_time": 10.0, "kind": "move", "side": "相手", "pokemon": "ユキメノコ"}]
+        assert p._build_move_effects(actions) == []
+
+    def test_users_own_faint_is_not_its_moves_effect(self, tmp_path):
+        """技を使ったあと、すなあらし等で自分が倒れてもその技の結果にはしない。"""
+        p = _pipe(tmp_path)
+        p._battle_tracker._opponent.append(FieldPokemon(name="カイリュー", fainted=True))
+        p._panel_state_history = [
+            (9.0, _panel(opponent=[("カイリュー", 5.0, None)])),
+            (25.0, _panel(opponent=[])),
+        ]
+        actions = [{"seq": 1, "event_time": 10.0, "kind": "move", "side": "相手", "pokemon": "カイリュー"}]
+        assert p._build_move_effects(actions) == []
+
     def test_posthoc_writes_move_effects(self, tmp_path, monkeypatch):
         p = _pipe(tmp_path)
         p._render_sink = RenderSink(tmp_path / "out")
